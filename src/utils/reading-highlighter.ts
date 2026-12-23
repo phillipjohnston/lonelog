@@ -5,11 +5,16 @@
  */
 
 import { App, MarkdownPostProcessorContext, TFile } from "obsidian";
-import { tokenizeLine, getTokenClass } from "./lonelog-tokenizer";
+import { tokenizeLines, getTokenClass, Token } from "./lonelog-tokenizer";
 import { DiceRoller } from "./dice-roller";
+import { CardRoller } from "./card-roller";
 import { TableResolver } from "./table-resolver";
 import { RollManager } from "./roll-manager";
-import { LonelogSettings } from "../settings";
+import { LonelogSettings, getParserOptions } from "../settings";
+
+function asString(value: unknown): string {
+	return typeof value === "string" ? value : typeof value === "number" || typeof value === "boolean" ? String(value) : "";
+}
 
 /**
  * Renders a single line of Lonelog notation into a target element.
@@ -19,22 +24,20 @@ function renderLine(
 	app: App,
 	settings: LonelogSettings,
 	rawLine: string,
+	tokens: Token[],
 	container: HTMLElement,
 	ctx: MarkdownPostProcessorContext,
 	lineIndexInBlock: number, // 0 if not in a code block
 	blockEl: HTMLElement // The element that defines the context for line number mapping
 ): void {
-	const lineEl = container.createEl("div", { cls: "ll-line" });
-
-	// Tokenize the line using shared logic
-	const tokens = tokenizeLine(rawLine);
+	const lineEl = container.createDiv({ cls: "ll-line" });
 
 	// Render each token as a span (or text node if plain text)
 	for (const token of tokens) {
 		if (token.type === "text") {
-			lineEl.appendChild(document.createTextNode(token.text));
+			lineEl.appendChild(container.ownerDocument.createTextNode(token.text));
 		} else {
-			lineEl.createEl("span", {
+			lineEl.createSpan({
 				cls: getTokenClass(token.type, "ll"),
 				text: token.text,
 			});
@@ -42,7 +45,7 @@ function renderLine(
 	}
 
 	// Add 🎲 button if it's a rollable line (d:, ?, tbl:, or gen:)
-	const trimmedLine = rawLine.trimStart().toLowerCase();
+	const trimmedLine = asString(rawLine).trimStart().toLowerCase();
 	const isIndented = rawLine.startsWith(" ") || rawLine.startsWith("\t");
 	
 	if (
@@ -55,7 +58,7 @@ function renderLine(
 	) {
 		const notation = DiceRoller.extractNotation(rawLine);
 		if (notation) {
-			const btn = lineEl.createEl("span", {
+			const btn = lineEl.createSpan({
 				cls: "lonelog-dice-widget",
 				text: "🎲",
 				attr: { title: `Roll ${notation} (inserts result)`, role: "button", tabindex: "0" },
@@ -71,13 +74,13 @@ function renderLine(
 				// absoluteLineNum: section start + offset + current line within the block
 				const absoluteLineNum = section.lineStart + lineIndexInBlock;
 
-				const content = await app.vault.read(file);
+					const content = asString(await app.vault.read(file));
 				const docLines = content.split("\n");
 				const rawLineAtRoll = docLines[absoluteLineNum];
 				if (rawLineAtRoll === undefined) return;
 
 				const tables = TableResolver.parseTables(content);
-				const isGenHeader = rawLineAtRoll.trimStart().toLowerCase().startsWith("gen:");
+					const isGenHeader = asString(rawLineAtRoll).trimStart().toLowerCase().startsWith("gen:");
 				
 				const lineChanges = new Map<number, string>();
 
@@ -128,6 +131,56 @@ function renderLine(
 			});
 		}
 	}
+	
+	// Add 🎴 button if it's a card notation directly on the line
+	if (settings.enableCardAddon) {
+		const cardRequests = CardRoller.extractCardRequests(rawLine);
+		if (cardRequests.length > 0) {
+			const notation = cardRequests.map(c => c.original).join(", ");
+			const btn = lineEl.createSpan({
+				cls: "lonelog-card-widget lonelog-dice-widget",
+				text: "🎴",
+				attr: { title: `Draw ${notation}`, role: "button", tabindex: "0" },
+			});
+
+			const doDraw = async (): Promise<void> => {
+				const section = ctx.getSectionInfo(blockEl);
+				if (!section) return;
+
+				const file = app.vault.getAbstractFileByPath(ctx.sourcePath);
+				if (!(file instanceof TFile)) return;
+
+				const absoluteLineNum = section.lineStart + lineIndexInBlock;
+
+				const content = await app.vault.read(file);
+				const docLines = content.split("\n");
+				const rawLineAtRoll = docLines[absoluteLineNum];
+				if (rawLineAtRoll === undefined) return;
+
+				const newLineText = CardRoller.processLine(rawLineAtRoll, settings.inlineCardDescriptions);
+				
+				if (newLineText && newLineText !== rawLineAtRoll) {
+					await app.vault.process(file, (data) => {
+						const lines = data.split("\n");
+						if (absoluteLineNum < lines.length) lines[absoluteLineNum] = newLineText;
+						return lines.join("\n");
+					});
+				}
+			};
+
+			btn.addEventListener("click", (e) => {
+				e.stopPropagation();
+				void doDraw();
+			});
+			btn.addEventListener("keydown", (e: KeyboardEvent) => {
+				if (e.key === "Enter" || e.key === " ") {
+					e.preventDefault();
+					e.stopPropagation();
+					void doDraw();
+				}
+			});
+		}
+	}
 }
 
 /**
@@ -145,9 +198,11 @@ export const lonelogBlockProcessor = (app: App, settings: LonelogSettings) => (
 		lines.pop();
 	}
 
+	const tokenLines = tokenizeLines(lines, getParserOptions(settings));
+
 	lines.forEach((rawLine, index) => {
 		// In a code block, line 0 is the fence, so first content line is offset 1
-		renderLine(app, settings, rawLine, pre, ctx, index + 1, el);
+		renderLine(app, settings, rawLine, tokenLines[index] || [], pre, ctx, index + 1, el);
 	});
 };
 
@@ -179,7 +234,7 @@ function processTarget(
 	ctx: MarkdownPostProcessorContext
 ): void {
 	// Only process if the text content starts with a Lonelog symbol or contains inline tags
-	const text = target.innerText;
+	const text = typeof target.innerText === "string" ? target.innerText : target.textContent ?? "";
 	const trimmed = text.trimStart();
 	
 	// Fast check: does it look like Lonelog?
@@ -190,6 +245,7 @@ function processTarget(
 	// Warning: This might break other Obsidian plugins that rely on the original DOM structure
 	// but for plain text notation it is generally safe.
 	const rawLines = text.split("\n");
+	const tokenLines = tokenizeLines(rawLines);
 	target.empty();
 	target.addClass("ll-global-container");
 	
@@ -197,6 +253,6 @@ function processTarget(
 		// For global elements, we don't have a simple "index in block".
 		// We'll pass 0 and rely on sectionInfo for the start.
 		// Note: SectionInfo for a paragraph returns the line index of the paragraph.
-		renderLine(app, settings, line, target, ctx, 0, target);
+		renderLine(app, settings, line, tokenLines[idx] || [], target, ctx, 0, target);
 	});
 }

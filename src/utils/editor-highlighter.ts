@@ -1,20 +1,25 @@
 /**
  * Lonelog Live Editor Highlighting (CodeMirror 6)
- * Highlights Lonelog notation inside ```lonelog code blocks.
+ * Highlights Lonelog notation inside ```lonelog and ```partylog code blocks.
  * Uses shared tokenizer for consistent highlighting across modes.
  */
 
 import { EditorView, Decoration, DecorationSet, ViewPlugin, ViewUpdate, WidgetType } from "@codemirror/view";
 import { Range, RangeSetBuilder } from "@codemirror/state";
 import { EditorState } from "@codemirror/state";
-import { tokenizeLine, getTokenClass } from "./lonelog-tokenizer";
+import { tokenizeLines, getTokenClass, Token } from "./lonelog-tokenizer";
 import { DiceRoller } from "./dice-roller";
+import { CardRoller } from "./card-roller";
 import { TableResolver } from "./table-resolver";
 import { RollManager } from "./roll-manager";
-import { LonelogSettings } from "../settings";
+import { LonelogSettings, getParserOptions } from "../settings";
+
+function asString(value: unknown): string {
+	return typeof value === "string" ? value : typeof value === "number" || typeof value === "boolean" ? String(value) : "";
+}
 
 // ---------------------------------------------------------------------------
-// Find lonelog blocks by scanning for fence markers
+// Find notation blocks by scanning for fence markers
 // ---------------------------------------------------------------------------
 
 function findLonelogBlocks(state: EditorState): Array<{ from: number, to: number }> {
@@ -27,9 +32,9 @@ function findLonelogBlocks(state: EditorState): Array<{ from: number, to: number
 	// but for typical notes, scanning line prefixes is fast.
 	for (let lineNum = 1; lineNum <= doc.lines; lineNum++) {
 		const line = doc.line(lineNum);
-		const text = line.text.trimStart();
+		const text = asString(line.text).trimStart();
 
-		if (!inLonelogBlock && text.startsWith("```lonelog")) {
+		if (!inLonelogBlock && (text.startsWith("```lonelog") || text.startsWith("```partylog"))) {
 			inLonelogBlock = true;
 			blockStart = line.to + 1;
 		} else if (inLonelogBlock && text.startsWith("```")) {
@@ -58,11 +63,14 @@ class DiceWidget extends WidgetType {
 	}
 
 	toDOM(view: EditorView): HTMLElement {
-		const span = document.createElement("span");
-		span.innerText = "🎲";
-		span.className = "lonelog-dice-widget";
-		span.title = `Roll ${this.notation} (inserts result)`;
-		span.setAttribute("role", "button");
+		const span = createSpan({
+			text: "🎲",
+			cls: "lonelog-dice-widget",
+			attr: {
+				title: `Roll ${this.notation} (inserts result)`,
+				role: "button",
+			},
+		});
 
 		// Use pointerdown/mousedown so it triggers before CodeMirror drops the node
 		span.onmousedown = (e) => {
@@ -85,11 +93,11 @@ class DiceWidget extends WidgetType {
 		const pos = view.posAtDOM(element);
 		if (pos === null) return;
 		const line = view.state.doc.lineAt(pos);
-		const lineText = line.text;
+		const lineText = asString(line.text);
 		
 		// 1. Detection: Are we on a gen: header?
 		const isGenHeader = lineText.trimStart().toLowerCase().startsWith("gen:");
-		const fullContent = view.state.doc.toString();
+		const fullContent = asString(view.state.doc.toString());
 		const tables = TableResolver.parseTables(fullContent);
 
 		if (isGenHeader) {
@@ -97,7 +105,7 @@ class DiceWidget extends WidgetType {
 			let currentIdx = line.number + 1;
 			while (currentIdx <= view.state.doc.lines) {
 				const nextLine = view.state.doc.line(currentIdx);
-				const nextLineText = nextLine.text;
+					const nextLineText = asString(nextLine.text);
 				
 				if (nextLineText.startsWith(" ") || nextLineText.startsWith("\t")) {
 					const newLineText = RollManager.processLine(nextLineText, this.settings, tables);
@@ -131,6 +139,61 @@ class DiceWidget extends WidgetType {
 }
 
 // ---------------------------------------------------------------------------
+// Card Widget
+// ---------------------------------------------------------------------------
+
+class CardWidget extends WidgetType {
+	constructor(
+		private readonly notation: string,
+		private readonly lineText: string,
+		private readonly settings: LonelogSettings
+	) {
+		super();
+	}
+
+	toDOM(view: EditorView): HTMLElement {
+		const span = createSpan({
+			text: "🎴",
+			cls: "lonelog-card-widget lonelog-dice-widget",
+			attr: {
+				title: `Draw ${this.notation}`,
+				role: "button",
+			},
+		});
+
+		span.onmousedown = (e) => {
+			e.preventDefault();
+			e.stopPropagation();
+			this.draw(view, span);
+		};
+		span.ontouchstart = (e) => {
+			e.preventDefault();
+			e.stopPropagation();
+			this.draw(view, span);
+		};
+
+		return span;
+	}
+
+	private draw(view: EditorView, element: HTMLElement): void {
+		const pos = view.posAtDOM(element);
+		if (pos === null) return;
+		const line = view.state.doc.lineAt(pos);
+		
+		const newLineText = CardRoller.processLine(line.text, this.settings.inlineCardDescriptions);
+		if (newLineText && newLineText !== line.text) {
+			view.dispatch({
+				changes: { from: line.from, to: line.to, insert: newLineText }
+			});
+		}
+	}
+
+	ignoreEvent(event: Event): boolean {
+		return event.type === "mousedown" || event.type === "click" || event.type === "touchstart";
+	}
+}
+
+// ---------------------------------------------------------------------------
 // Decoration builder
 // ---------------------------------------------------------------------------
 
@@ -138,7 +201,7 @@ function buildDecorations(view: EditorView, settings: LonelogSettings): Decorati
 	const builder = new RangeSetBuilder<Decoration>();
 	const decorations: Array<Range<Decoration>> = [];
 
-	const allBlocks = settings.enableGlobalNotation ? [] : findLonelogBlocks(view.state);
+	const allBlocks = findLonelogBlocks(view.state);
 
 	for (const { from, to } of view.visibleRanges) {
 		const doc = view.state.doc;
@@ -147,10 +210,20 @@ function buildDecorations(view: EditorView, settings: LonelogSettings): Decorati
 			// Process everything in the visible range
 			const startLine = doc.lineAt(from).number;
 			const endLine = doc.lineAt(to).number;
+			const lines = [];
 			
 			for (let lineNum = startLine; lineNum <= endLine; lineNum++) {
-				const line = doc.line(lineNum);
-				processLineDecorations(line, decorations, settings);
+				lines.push(doc.line(lineNum));
+			}
+
+			const tokenLines = tokenizeLines(
+				lines.map((line) => line.text),
+				getParserOptions(settings)
+			);
+			for (let index = 0; index < lines.length; index++) {
+				const line = lines[index]!;
+				const isBlock = allBlocks.some(b => line.from >= b.from && line.to <= b.to);
+				processLineDecorations(line, tokenLines[index] || [], decorations, settings, isBlock);
 			}
 		} else {
 			// Filter blocks that overlap with the visible range
@@ -159,11 +232,20 @@ function buildDecorations(view: EditorView, settings: LonelogSettings): Decorati
 			for (const block of visibleBlocks) {
 				const startLine = doc.lineAt(Math.max(block.from, from)).number;
 				const endLine = doc.lineAt(Math.min(block.to, to)).number;
+				const lines = [];
 
 				for (let lineNum = startLine; lineNum <= endLine; lineNum++) {
 					const line = doc.line(lineNum);
 					if (line.from < block.from || line.to > block.to) continue;
-					processLineDecorations(line, decorations, settings);
+					lines.push(line);
+				}
+
+				const tokenLines = tokenizeLines(
+				lines.map((line) => line.text),
+				getParserOptions(settings)
+			);
+				for (let index = 0; index < lines.length; index++) {
+					processLineDecorations(lines[index]!, tokenLines[index] || [], decorations, settings, true);
 				}
 			}
 		}
@@ -182,8 +264,10 @@ function buildDecorations(view: EditorView, settings: LonelogSettings): Decorati
  */
 function processLineDecorations(
 	line: { from: number; to: number; text: string },
+	tokens: Token[],
 	decorations: Array<Range<Decoration>>,
-	settings: LonelogSettings
+	settings: LonelogSettings,
+	isBlock: boolean
 ): void {
 	const lineText = line.text;
 
@@ -191,11 +275,8 @@ function processLineDecorations(
 	decorations.push({
 		from: line.from,
 		to: line.from,
-		value: Decoration.line({ class: "ll-ed-line" }),
+		value: Decoration.line({ class: isBlock ? "ll-ed-line ll-ed-block-line" : "ll-ed-line" }),
 	});
-
-	// Tokenize using shared logic
-	const tokens = tokenizeLine(lineText);
 
 	// Convert tokens to CM6 decorations
 	for (const token of tokens) {
@@ -212,7 +293,7 @@ function processLineDecorations(
 	}
 
 	// Check for rollable line (d:, ?, tbl:, or gen:)
-	const trimmedLine = lineText.trimStart().toLowerCase();
+	const trimmedLine = asString(lineText).trimStart().toLowerCase();
 	if (
 		settings.enableDiceRoller &&
 		(trimmedLine.startsWith("d:") ||
@@ -222,16 +303,30 @@ function processLineDecorations(
 			lineText.startsWith(" ") || 
 			lineText.startsWith("\t"))
 	) {
-		const notation = DiceRoller.extractNotation(lineText);
-		if (notation) {
+		const cardRequests = settings.enableCardAddon ? CardRoller.extractCardRequests(lineText) : [];
+		if (cardRequests.length > 0) {
+			// Card draw requested
 			decorations.push({
 				from: line.to,
 				to: line.to,
 				value: Decoration.widget({
-					widget: new DiceWidget(notation, settings),
+					widget: new CardWidget(cardRequests.map(c => c.original).join(", "), lineText, settings),
 					side: 1,
 				}),
 			});
+		} else {
+			// standard dice roller
+			const notation = DiceRoller.extractNotation(lineText);
+			if (notation && DiceRoller.roll(notation) !== null) {
+				decorations.push({
+					from: line.to,
+					to: line.to,
+					value: Decoration.widget({
+						widget: new DiceWidget(notation, settings),
+						side: 1,
+					}),
+				});
+			}
 		}
 	}
 }
@@ -249,6 +344,10 @@ export const lonelogEditorPlugin = (settings: LonelogSettings) => ViewPlugin.fro
 		}
 
 		update(update: ViewUpdate) {
+			// IME composition can emit many intermediate document updates.
+			// Skip expensive decoration rebuilds until composition settles.
+			if (update.view.composing) return;
+
 			if (update.docChanged || update.viewportChanged) {
 				this.decorations = buildDecorations(update.view, settings);
 			}

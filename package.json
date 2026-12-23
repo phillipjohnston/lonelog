@@ -1,8 +1,8 @@
 {
 	"name": "lonelog",
-	"version": "1.4.0",
-	"author": "Bastion del Dinosaurio",
-	"description": "Streamline solo TTRPG journaling with Lonelog notation shortcuts and templates.",
+	"version": "1.6.6",
+	"author": "Snifer (Bastion del Dinosaurio)",
+	"description": "Streamline solo and group TTRPG journaling with Lonelog and Partylog notation shortcuts, dashboards, and templates.",
 	"main": "main.js",
 	"type": "module",
 	"scripts": {
@@ -17,23 +17,24 @@
 	"license": "0-BSD",
 	"devDependencies": {
 		"@eslint/js": "9.30.1",
-		"@eslint/json": "^1.2.0",
-		"@types/jest": "^30.0.0",
+		"@eslint/json": "0.14.0",
+		"@types/jest": "^29.5.14",
 		"@types/node": "^16.11.6",
 		"esbuild": "0.25.5",
-		"eslint-plugin-obsidianmd": "0.1.9",
+		"eslint-plugin-obsidianmd": "^0.1.8",
 		"globals": "14.0.0",
-		"jest": "^30.3.0",
+		"jest": "^29.7.0",
 		"jiti": "2.6.1",
-		"ts-jest": "^29.4.9",
+		"ts-jest": "^29.4.14",
 		"ts-node": "^10.9.2",
 		"tslib": "2.4.0",
 		"typescript": "^5.8.3",
-		"typescript-eslint": "8.35.1"
+		"typescript-eslint": "^8.71.1"
 	},
 	"dependencies": {
-		"@codemirror/state": "^6.6.0",
-		"@codemirror/view": "^6.41.0",
-		"obsidian": "latest"
+		"@codemirror/state": "6.5.0",
+		"@codemirror/view": "6.38.6",
+		"moment": "^2.31.0",
+		"obsidian": "^1.13.1"
 	}
 }

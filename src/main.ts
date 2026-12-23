@@ -12,25 +12,42 @@ import { ThreadBrowserView, THREAD_VIEW_TYPE } from "./ui/thread-view";
 import { SceneNavigatorView, SCENE_NAV_TYPE } from "./ui/scene-nav";
 import { DASHBOARD_VIEW_TYPE, DashboardView } from "ui/dashboard-view";
 import { CombatTrackerView, COMBAT_VIEW_TYPE } from "./ui/combat-view";
+import { DungeonStatusView, DUNGEON_VIEW_TYPE } from "./ui/dungeon-view";
+import { ResourceStatusView, RESOURCE_VIEW_TYPE } from "./ui/resource-view";
+import { PartylogDashboardView, PARTYLOG_DASHBOARD_VIEW_TYPE } from "./ui/partylog-dashboard-view";
 import { lonelogBlockProcessor, lonelogGlobalProcessor } from "./utils/reading-highlighter";
 import { lonelogEditorPlugin } from "./utils/editor-highlighter";
+import { createLonelogApi, type LonelogApi } from "./api";
+import { NotationParser } from "./utils/parser";
 
 export default class LonelogPlugin extends Plugin {
 	settings: LonelogSettings;
 	autoComplete: LonelogAutoComplete;
+	api!: LonelogApi;
+	private apiInternal!: ReturnType<typeof createLonelogApi>["internal"];
 
 	async onload() {
 		console.debug("Loading Lonelog plugin");
 
 		await this.loadSettings();
+		const apiBundle = createLonelogApi(this);
+		this.api = apiBundle.api;
+		this.apiInternal = apiBundle.internal;
 
 		// Set locale from settings
 		setLocale(this.settings.locale || "en");
+
+		// Apply the token font weight from settings
+		this.applyFontWeightSetting();
 
 		// Register reading mode highlighting (if enabled)
 		if (this.settings.enableReadingHighlighting) {
 			this.registerMarkdownCodeBlockProcessor(
 				"lonelog",
+				lonelogBlockProcessor(this.app, this.settings)
+			);
+			this.registerMarkdownCodeBlockProcessor(
+				"partylog",
 				lonelogBlockProcessor(this.app, this.settings)
 			);
 
@@ -52,23 +69,35 @@ export default class LonelogPlugin extends Plugin {
 		// Register views
 		this.registerView(
 			PROGRESS_VIEW_TYPE,
-			(leaf) => new ProgressTrackerView(leaf)
+			(leaf) => new ProgressTrackerView(leaf, this)
 		);
 		this.registerView(
 			THREAD_VIEW_TYPE,
-			(leaf) => new ThreadBrowserView(leaf)
+			(leaf) => new ThreadBrowserView(leaf, this)
 		);
 		this.registerView(
 			SCENE_NAV_TYPE,
-			(leaf) => new SceneNavigatorView(leaf)
+			(leaf) => new SceneNavigatorView(leaf, this)
 		);
 		this.registerView(
 			DASHBOARD_VIEW_TYPE,
-			(leaf) => new DashboardView(leaf)
+			(leaf) => new DashboardView(leaf, this)
 		);
 		this.registerView(
 			COMBAT_VIEW_TYPE,
-			(leaf) => new CombatTrackerView(leaf)
+			(leaf) => new CombatTrackerView(leaf, this)
+		);
+		this.registerView(
+			DUNGEON_VIEW_TYPE,
+			(leaf) => new DungeonStatusView(leaf, this)
+		);
+		this.registerView(
+			RESOURCE_VIEW_TYPE,
+			(leaf) => new ResourceStatusView(leaf, this)
+		);
+		this.registerView(
+			PARTYLOG_DASHBOARD_VIEW_TYPE,
+			(leaf) => new PartylogDashboardView(leaf, this)
 		);
 
 		// Detach all views
@@ -77,16 +106,21 @@ export default class LonelogPlugin extends Plugin {
 		this.app.workspace.detachLeavesOfType(SCENE_NAV_TYPE);
 		this.app.workspace.detachLeavesOfType(DASHBOARD_VIEW_TYPE);
 		this.app.workspace.detachLeavesOfType(COMBAT_VIEW_TYPE);
+		this.app.workspace.detachLeavesOfType(DUNGEON_VIEW_TYPE);
+		this.app.workspace.detachLeavesOfType(RESOURCE_VIEW_TYPE);
+		this.app.workspace.detachLeavesOfType(PARTYLOG_DASHBOARD_VIEW_TYPE);
 
 		// Register auto-completion
-		this.autoComplete = new LonelogAutoComplete(this.app);
+		this.autoComplete = new LonelogAutoComplete(this.app, this);
 		this.registerEditorSuggest(this.autoComplete);
 
 		// Add Ribbon Icon for View Selector
 		const ribbonIconEl = this.addRibbonIcon("layout-list", "Lonelog views", (evt: MouseEvent) => {
-			if (this.settings.defaultRibbonView) {
+			const defaultView = this.settings.defaultRibbonView;
+			const partylogDisabled = defaultView === PARTYLOG_DASHBOARD_VIEW_TYPE && !this.settings.enablePartylogAddon;
+			if (defaultView && !partylogDisabled) {
 				// Left click with default set: activate it
-				void this.activateView(this.settings.defaultRibbonView);
+				void this.activateView(defaultView);
 			} else {
 				// No default: show menu
 				this.showViewSelectorMenu(evt);
@@ -101,6 +135,10 @@ export default class LonelogPlugin extends Plugin {
 		// Handle frontmatter updates on file modification
 		this.registerEvent(
 			this.app.vault.on("modify", async (file) => {
+				if (file instanceof TFile) {
+					void this.apiInternal.emitNoteChanged(file);
+				}
+
 				if (!this.settings.autoUpdateLastUpdate) return;
 
 				// Ensure it's a markdown file
@@ -134,7 +172,16 @@ export default class LonelogPlugin extends Plugin {
 
 	onunload() {
 		removeHighlightColors();
+		window.activeDocument.body.classList.remove("ll-reduced-boldness");
 		console.debug("Unloading Lonelog plugin");
+	}
+
+	applyFontWeightSetting() {
+		if (this.settings.tokenFontWeight === "normal") {
+			window.activeDocument.body.classList.add("ll-reduced-boldness");
+		} else {
+			window.activeDocument.body.classList.remove("ll-reduced-boldness");
+		}
 	}
 
 	async loadSettings() {
@@ -147,6 +194,9 @@ export default class LonelogPlugin extends Plugin {
 
 	async saveSettings() {
 		await this.saveData(this.settings);
+		NotationParser.clearCache();
+		this.autoComplete?.invalidateCache();
+		this.apiInternal.emitSettingsChanged();
 	}
 
 	registerCommands(): void {
@@ -188,6 +238,14 @@ export default class LonelogPlugin extends Plugin {
 			name: t("commands.roll-dice-on-line"),
 			editorCallback: (editor) => {
 				NotationCommands.rollDiceOnLine(editor, this.settings);
+			},
+		});
+
+		this.addCommand({
+			id: "draw-card-on-line",
+			name: t("commands.draw-card-on-line"),
+			editorCallback: (editor) => {
+				NotationCommands.drawCardOnLine(editor, this.settings);
 			},
 		});
 
@@ -306,6 +364,56 @@ export default class LonelogPlugin extends Plugin {
 			},
 		});
 
+		this.addCommand({
+			id: "insert-room-tag",
+			name: t("commands.insert-room-tag"),
+			editorCheckCallback: (checking: boolean, editor) => {
+				if (checking) return this.settings.enableDungeonAddon;
+				if (editor) NotationCommands.insertRoomTag(editor, this.settings);
+				return true;
+			},
+		});
+
+		this.addCommand({
+			id: "insert-dungeon-status",
+			name: t("commands.insert-dungeon-status"),
+			editorCheckCallback: (checking: boolean, editor) => {
+				if (checking) return this.settings.enableDungeonAddon;
+				if (editor) NotationCommands.insertDungeonStatus(editor, this.settings);
+				return true;
+			},
+		});
+
+		this.addCommand({
+			id: "insert-inventory-tag",
+			name: t("commands.insert-inventory-tag"),
+			editorCheckCallback: (checking: boolean, editor) => {
+				if (checking) return this.settings.enableResourceAddon;
+				if (editor) NotationCommands.insertInventoryTag(editor, this.settings);
+				return true;
+			},
+		});
+
+		this.addCommand({
+			id: "insert-wealth-tag",
+			name: t("commands.insert-wealth-tag"),
+			editorCheckCallback: (checking: boolean, editor) => {
+				if (checking) return this.settings.enableResourceAddon;
+				if (editor) NotationCommands.insertWealthTag(editor, this.settings);
+				return true;
+			},
+		});
+
+		this.addCommand({
+			id: "insert-resources-block",
+			name: t("commands.insert-resources-block"),
+			editorCheckCallback: (checking: boolean, editor) => {
+				if (checking) return this.settings.enableResourceAddon;
+				if (editor) NotationCommands.insertResourcesBlock(editor, this.settings);
+				return true;
+			},
+		});
+
 		// Phase 2: Template commands
 		this.addCommand({
 			id: "insert-campaign-header",
@@ -319,7 +427,7 @@ export default class LonelogPlugin extends Plugin {
 			id: "insert-session-header",
 			name: t("commands.insert-session-header"),
 			editorCallback: (editor) => {
-				TemplateCommands.insertSessionHeader(editor);
+				TemplateCommands.insertSessionHeader(editor, this.settings);
 			},
 		});
 
@@ -330,7 +438,9 @@ export default class LonelogPlugin extends Plugin {
 				TemplateCommands.insertSceneMarker(
 					this.app,
 					editor,
-					this.settings.promptForSceneContext
+					this.settings.promptForSceneContext,
+					false,
+					this.settings
 				);
 			},
 		});
@@ -343,7 +453,8 @@ export default class LonelogPlugin extends Plugin {
 					this.app,
 					editor,
 					this.settings.promptForSceneContext,
-					true
+					true,
+					this.settings
 				);
 			},
 		});
@@ -410,11 +521,36 @@ export default class LonelogPlugin extends Plugin {
 		});
 
 		this.addCommand({
+			id: "open-dungeon-status",
+			name: t("commands.open-dungeon-status"),
+			callback: () => {
+				void this.activateView(DUNGEON_VIEW_TYPE);
+			},
+		});
+
+		this.addCommand({
+			id: "open-resources",
+			name: t("commands.open-resources"), // I need to add this
+			callback: () => {
+				void this.activateView(RESOURCE_VIEW_TYPE);
+			},
+		});
+
+		this.addCommand({
 			id: "open-view-selector",
 			name: t("commands.open-view-selector"),
 			callback: () => {
 				// Use undefined to center the menu if called from command palette
 				this.showViewSelectorMenu(undefined);
+			},
+		});
+
+		this.addCommand({
+			id: "show-partylog-dashboard",
+			name: t("commands.show-partylog-dashboard"),
+			callback: () => {
+				if (!this.settings.enablePartylogAddon) return;
+				void this.activateView(PARTYLOG_DASHBOARD_VIEW_TYPE);
 			},
 		});
 	}
@@ -425,7 +561,7 @@ export default class LonelogPlugin extends Plugin {
 		let leaf = workspace.getLeavesOfType(viewType)[0];
 
 		if (!leaf) {
-			if (viewType === DASHBOARD_VIEW_TYPE) {
+			if (viewType === DASHBOARD_VIEW_TYPE || viewType === PARTYLOG_DASHBOARD_VIEW_TYPE) {
 				// Create new leaf in the main workspace (tab)
 				leaf = workspace.getLeaf('tab');
 			} else {
@@ -443,6 +579,7 @@ export default class LonelogPlugin extends Plugin {
 
 		// Reveal the leaf
 		void workspace.revealLeaf(leaf);
+		this.apiInternal.emitViewOpened(viewType);
 	}
 
 	/**
@@ -457,7 +594,17 @@ export default class LonelogPlugin extends Plugin {
 			{ id: THREAD_VIEW_TYPE, name: t("views.thread-title"), icon: "list" },
 			{ id: SCENE_NAV_TYPE, name: t("views.scene-title"), icon: "map" },
 			{ id: COMBAT_VIEW_TYPE, name: t("views.combat-tracker-title"), icon: "swords" },
+			{ id: DUNGEON_VIEW_TYPE, name: t("views.dungeon-title"), icon: "map" },
+			{ id: RESOURCE_VIEW_TYPE, name: t("views.resources-header"), icon: "coins" },
 		];
+
+		if (this.settings.enablePartylogAddon) {
+			views.push({
+				id: PARTYLOG_DASHBOARD_VIEW_TYPE,
+				name: t("views.partylog-dashboard-title"),
+				icon: "users",
+			});
+		}
 
 		views.forEach((view) => {
 			const isDefault = this.settings.defaultRibbonView === view.id;
