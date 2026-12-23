@@ -138,7 +138,7 @@ type LonelogApi = {
   };
 };
 
-const lonelogPlugin = app.plugins.plugins["lonelog"] as { api?: LonelogApi } | undefined;
+const lonelogPlugin = app.plugins.plugins["lonelog-pj"] as { api?: LonelogApi } | undefined;
 
 const api = lonelogPlugin?.api;
 if (!api || api.apiVersion !== "1") return;

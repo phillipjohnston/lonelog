@@ -8,7 +8,7 @@ Spanish version: [`lonelog-api-es.md`](./lonelog-api-es.md)
 
 ## Quick path
 
-1. Get the plugin instance from `app.plugins.plugins["lonelog"]`.
+1. Get the plugin instance from `app.plugins.plugins["lonelog-pj"]`.
 2. Read `plugin.api`.
 3. Check `api.apiVersion === "1"`.
 4. Prefer `api.json.*` or `api.adapters.*` for external integrations.
@@ -20,7 +20,7 @@ import type { App } from "obsidian";
 function getLonelogApi(app: App) {
   const plugin = (app as App & {
     plugins?: { plugins?: Record<string, { api?: unknown }> };
-  }).plugins?.plugins?.["lonelog"];
+  }).plugins?.plugins?.["lonelog-pj"];
 
   if (!plugin || !plugin.api) return null;
 

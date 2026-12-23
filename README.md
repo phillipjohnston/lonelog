@@ -1,4 +1,7 @@
 # Lonelog for Obsidian - Solo TTRPG Journaling
+
+> This is Phillip Johnston's fork of [Snifer/lonelog](https://github.com/Snifer/lonelog). It uses the plugin ID `lonelog-pj`, so that updates of the original don't replace it. Don't enable both at once: they use the same views and commands.
+
 [![Obsidian](https://img.shields.io/badge/Obsidian-Plugin-7C3AED?logo=obsidian)](https://obsidian.md/plugins)
 [![version](https://img.shields.io/badge/version-1.6.4-blue.svg)](https://github.com/snifer/lonelog/releases)
 [![license](https://img.shields.io/badge/license-0--BSD-green.svg)](LICENSE)
@@ -138,7 +141,7 @@ type LonelogApi = {
   };
 };
 
-const lonelogPlugin = app.plugins.plugins["lonelog"] as { api?: LonelogApi } | undefined;
+const lonelogPlugin = app.plugins.plugins["lonelog-pj"] as { api?: LonelogApi } | undefined;
 
 const api = lonelogPlugin?.api;
 if (!api || api.apiVersion !== "1") return;
