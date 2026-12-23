@@ -496,6 +496,8 @@ export class LonelogSettingTab extends PluginSettingTab {
 					.addOption("lonelog-thread-view", t("views.thread-title"))
 					.addOption("lonelog-scene-nav", t("views.scene-title"))
 					.addOption("lonelog-combat-view", t("views.combat-tracker-title"))
+					.addOption("lonelog-dungeon-view", t("views.dungeon-title"))
+					.addOption("lonelog-resource-view", t("views.resources-header"))
 					.addOption("lonelog-partylog-dashboard", t("views.partylog-dashboard-title"));
 
 				dropdown
@@ -508,6 +510,14 @@ export class LonelogSettingTab extends PluginSettingTab {
 			);
 
 		const editorSection = this.renderSubsection(containerEl, t("settings.subsection-syntax-editor"));
+		// Highlighting is set up once, when the plugin loads
+		let reloadHint: HTMLElement | null = null;
+		const showReloadHint = () => {
+			reloadHint ??= editorSection.createDiv({
+				text: t("settings.reload-warning"),
+				cls: "setting-item-description mod-warning",
+			});
+		};
 
 		new Setting(editorSection)
 			.setName(t("settings.token-font-weight"))
@@ -563,12 +573,7 @@ export class LonelogSettingTab extends PluginSettingTab {
 					.onChange(async (value) => {
 						this.plugin.settings.enableEditorHighlighting = value;
 						await this.plugin.saveSettings();
-						if (!value) {
-							editorSection.createDiv({
-								text: t("settings.reload-warning"),
-								cls: "setting-item-description mod-warning",
-							});
-						}
+						showReloadHint();
 					})
 			);
 
@@ -581,6 +586,7 @@ export class LonelogSettingTab extends PluginSettingTab {
 					.onChange(async (value) => {
 						this.plugin.settings.enableReadingHighlighting = value;
 						await this.plugin.saveSettings();
+						showReloadHint();
 					})
 			);
 
@@ -593,6 +599,7 @@ export class LonelogSettingTab extends PluginSettingTab {
 					.onChange(async (value) => {
 						this.plugin.settings.enableGlobalNotation = value;
 						await this.plugin.saveSettings();
+						showReloadHint();
 					})
 			);
 	}
@@ -1224,10 +1231,10 @@ export class LonelogSettingTab extends PluginSettingTab {
 				const hexValue = colorPicker.value;
 				text.setValue(hexValue);
 				this.plugin.settings[def.key] = hexValue;
-				void this.plugin.saveSettings().then(() => {
-					applyHighlightColors(this.plugin.settings);
-				});
+				applyHighlightColors(this.plugin.settings);
 			});
+			// Dragging in the picker changes the color many times a second
+			colorPicker.addEventListener("change", () => void this.plugin.saveSettings());
 		});
 
 		// Add reset button

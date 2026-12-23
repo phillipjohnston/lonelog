@@ -13,6 +13,7 @@ import {
 	partitionArchivedEntities,
 } from "../utils/parser";
 import { getParserOptions, subscribeToSettingsChange } from "../settings";
+import { clearForRedraw, openAtLine } from "./view-helpers";
 import type LonelogPlugin from "../main";
 
 export const THREAD_VIEW_TYPE = "lonelog-thread-view";
@@ -71,11 +72,11 @@ export class ThreadBrowserView extends ItemView {
 	async refresh(): Promise<void> {
 		const refreshId = ++this.lastRefreshId;
 		const container = this.contentEl;
-		container.empty();
 
 		// Get active file
 		const activeFile = this.app.workspace.getActiveFile();
 		if (!activeFile) {
+			container.empty();
 			container.createDiv({
 				text: t("views.no-active-file"),
 				cls: "lonelog-empty-state",
@@ -83,6 +84,7 @@ export class ThreadBrowserView extends ItemView {
 			return;
 		}
 
+		const sameNote = this.currentFile === activeFile;
 		this.currentFile = activeFile;
 
 		// Read and parse file
@@ -90,6 +92,7 @@ export class ThreadBrowserView extends ItemView {
 
 		// If a new refresh has started, don't proceed with this one
 		if (refreshId !== this.lastRefreshId) return;
+		clearForRedraw(container, sameNote);
 
 		const options = this.plugin ? getParserOptions(this.plugin.settings) : undefined;
 		this.parsedElements = NotationParser.parse(content, options);
@@ -470,19 +473,7 @@ export class ThreadBrowserView extends ItemView {
 	}
 
 	private jumpToLine(line: number): void {
-		if (!this.currentFile) return;
-
-		const leaf = this.app.workspace.getLeaf(false);
-		void leaf.openFile(this.currentFile).then(() => {
-			const editor = this.app.workspace.activeEditor?.editor;
-			if (editor) {
-				editor.setCursor({ line, ch: 0 });
-				editor.scrollIntoView(
-					{ from: { line, ch: 0 }, to: { line, ch: 0 } },
-					true
-				);
-			}
-		});
+		void openAtLine(this.app, this.currentFile, line, this.leaf);
 	}
 
 	async onClose(): Promise<void> {

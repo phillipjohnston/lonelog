@@ -808,11 +808,19 @@ async function readMarkdownFile(host: LonelogApiHost, file: TFile): Promise<stri
 	}
 }
 
-async function writeMarkdownFile(host: LonelogApiHost, file: TFile, content: string): Promise<void> {
+/** `original` is the text the change is based on. If the file has changed since, nothing is written. */
+async function writeMarkdownFile(host: LonelogApiHost, file: TFile, content: string, original: string): Promise<void> {
 	assertMarkdownFile(file);
 
 	try {
-		await host.app.vault.modify(file, content);
+		if (typeof host.app.vault.process !== "function") {
+			await host.app.vault.modify(file, content);
+			return;
+		}
+		await host.app.vault.process(file, (data) => {
+			if (data !== original) throw new Error("The file changed while it was being updated. Try again.");
+			return content;
+		});
 	} catch (error) {
 		throw new LonelogApiError(
 			LONELOG_API_ERROR_CODES.FILE_WRITE_FAILED,
@@ -854,13 +862,7 @@ function serializeProgressTag(input: LonelogApiProgressTagInput): string {
 			}
 			return `[E:${input.name} ${input.current}/${input.max}]`;
 		case "track":
-			if (input.max === undefined) {
-				throw new LonelogApiError(
-					LONELOG_API_ERROR_CODES.INVALID_INPUT,
-					"Tracks require a max value."
-				);
-			}
-			return `[Track:${input.name} ${input.current}/${input.max}]`;
+			return `[Track:${input.name} ${input.current}${input.max === undefined ? "" : `/${input.max}`}]`;
 		case "clock":
 			if (input.max === undefined) {
 				throw new LonelogApiError(
@@ -884,7 +886,7 @@ function upsertProgressInContent(content: string, input: LonelogApiProgressTagIn
 			regex = new RegExp(`\\[E:${escapeRegex(input.name)}\\s+\\d+(?:\\.\\d+)?\\/\\d+(?:\\.\\d+)?(?:\\s*->\\s*\\d+(?:\\.\\d+)?\\/\\d+(?:\\.\\d+)?)?\\]`, "g");
 			break;
 		case "track":
-			regex = new RegExp(`\\[Track:${escapeRegex(input.name)}\\s+\\d+(?:\\.\\d+)?\\/\\d+(?:\\.\\d+)?(?:\\s*->\\s*\\d+(?:\\.\\d+)?\\/\\d+(?:\\.\\d+)?)?\\]`, "g");
+			regex = new RegExp(`\\[Track:${escapeRegex(input.name)}\\s+[\\d./]+(?:\\s*->\\s*[\\d./]+)?\\]`, "g");
 			break;
 		case "clock":
 			regex = new RegExp(`\\[Clock:${escapeRegex(input.name)}\\s+\\d+(?:\\.\\d+)?\\/\\d+(?:\\.\\d+)?(?:\\s*->\\s*\\d+(?:\\.\\d+)?\\/\\d+(?:\\.\\d+)?)?\\]`, "g");
@@ -1136,7 +1138,7 @@ function updateRoomWith(content: string, roomId: string, updater: (room: ParsedR
 }
 
 function serializeCombatantTag(input: LonelogApiCombatantInput): string {
-	const prefix = input.type === "pc" ? "PC" : "F";
+	const prefix = { pc: "PC", ally: "N", foe: "F" }[input.type];
 	const stats = input.stats && input.stats.length > 0 ? `|${input.stats.join("|")}` : "";
 	return `[${prefix}:${input.name}${stats}]`;
 }
@@ -1149,25 +1151,14 @@ function serializeCombatRoundLine(round: number): string {
 	return `Rd${round}`;
 }
 
-function appendBeforeLastCombatClosing(content: string, line: string): LonelogApiMutationResult<string> {
-	const closingRegex = /\[\/COMBAT\]/gi;
-	const lastClosing = findLastMatch(content, closingRegex);
-	if (!lastClosing) {
-		return {
-			content: appendLine(content, line),
-			value: line,
-			updated: false,
-			inserted: true,
-		};
-	}
-
-	const insertion = `${line}\n`;
-	const nextContent = `${content.slice(0, lastClosing.index)}${insertion}${content.slice(lastClosing.index)}`;
+function addLineToLastEncounter(content: string, line: string): LonelogApiMutationResult<string> {
+	// The last encounter can be an open one after others that are closed
+	if (getEncounterById(content)) return insertLineInEncounter(content, undefined, line);
 	return {
-		content: nextContent,
+		content: appendLine(content, line),
 		value: line,
-		updated: true,
-		inserted: false,
+		updated: false,
+		inserted: true,
 	};
 }
 
@@ -1192,7 +1183,10 @@ function insertLineInEncounter(content: string, encounterId: string | undefined,
 	}
 
 	const lines = splitContentLines(content);
-	const insertIndex = encounter.endLine ?? lines.length;
+	// An encounter that ends at the next heading has no closing line to go before
+	const { endLine } = encounter;
+	const isClosingLine = endLine !== undefined && /\[\/COMBAT\]/i.test(lines[endLine] ?? "");
+	const insertIndex = endLine === undefined ? lines.length : isClosingLine ? endLine : endLine + 1;
 	lines.splice(insertIndex, 0, line);
 	return {
 		content: joinContentLines(lines),
@@ -1200,6 +1194,10 @@ function insertLineInEncounter(content: string, encounterId: string | undefined,
 		updated: true,
 		inserted: false,
 	};
+}
+
+function combatantTagRegex(name: string): RegExp {
+	return new RegExp(`\\[(?:PC|N|F):\\s*${escapeRegex(name)}\\s*(?:\\|[^\\]]*)?\\]`, "gi");
 }
 
 function updateCombatantInEncounterContent(
@@ -1220,7 +1218,9 @@ function updateCombatantInEncounterContent(
 	});
 	const lines = splitContentLines(content);
 	const lineIndex = combatant.line;
-	lines[lineIndex] = lines[lineIndex]?.replace(/\[(?:PC|F):[^\]]+\]/, nextTag) ?? nextTag;
+	const line = lines[lineIndex] ?? "";
+	const last = findLastMatch(line, combatantTagRegex(input.name));
+	lines[lineIndex] = last ? line.slice(0, last.index) + nextTag + line.slice(last.index + last[0].length) : nextTag;
 	return {
 		content: joinContentLines(lines),
 		value: nextTag,
@@ -1236,8 +1236,13 @@ function removeCombatantInEncounterContent(content: string, encounterId: string,
 		throw new LonelogApiError(LONELOG_API_ERROR_CODES.INVALID_INPUT, `Combatant "${name}" not found in encounter.`);
 	}
 
-	const lines = splitContentLines(content);
-	lines.splice(combatant.line, 1);
+	// Earlier mentions would bring the combatant back. Other text in a line stays.
+	const end = encounter.endLine ?? Infinity;
+	const lines = splitContentLines(content).flatMap((line, index) => {
+		if (index < encounter.startLine || index > end) return [line];
+		const next = line.replace(combatantTagRegex(name), "");
+		return next !== line && next.trim() === "" ? [] : [next];
+	});
 	return {
 		content: joinContentLines(lines),
 		value: name,
@@ -1308,25 +1313,23 @@ function upsertRawPartylogLineInBlockContent(
 		};
 	}
 
+	// Replace the last tag itself. The text around it, and blank lines, stay.
 	const blockText = block[0];
-	const inner = blockText.replace(/^```partylog\b\s*\n?/, "").replace(/\n?```$/, "");
-	const lines = inner.length > 0 ? inner.split("\n") : [];
-	let replaced = false;
-	for (let index = lines.length - 1; index >= 0; index--) {
-		if (matcher.test(lines[index] ?? "")) {
-			lines[index] = line;
-			replaced = true;
-			break;
-		}
-	}
-	if (!replaced) lines.push(line);
-	const updatedBlock = `\`\`\`partylog\n${lines.filter(Boolean).join("\n")}\n\`\`\``;
+	const last = findLastMatch(blockText, matcher);
+	if (!last) return appendRawPartylogLineToBlockContent(content, blockIndex, line);
+	const start = block.index + last.index;
 	return {
-		content: `${content.slice(0, block.index)}${updatedBlock}${content.slice(block.index + blockText.length)}`,
+		content: `${content.slice(0, start)}${line}${content.slice(start + last[0].length)}`,
 		value: line,
-		updated: replaced,
-		inserted: !replaced,
+		updated: true,
+		inserted: false,
 	};
+}
+
+/** Matches a whole tag, such as "[Goal:Escort the Prince|Active]". */
+function partylogTagRegex(type: string, name?: string): RegExp {
+	const rest = name === undefined ? "[^\\]]*" : `\\s*${escapeRegex(name)}\\s*(?:\\|[^\\]]*)?`;
+	return new RegExp(`\\[${type}:${rest}\\]`, "gi");
 }
 
 function serializePartylogEntry(input: LonelogApiPartylogEntryInput): string {
@@ -1628,7 +1631,7 @@ export function createLonelogApi(host: LonelogApiHost): {
 				async upsertRoomInFile(file: TFile, input: LonelogApiRoomTagInput): Promise<LonelogApiMutationResult<string>> {
 					const content = await readMarkdownFile(host, file);
 					const result = upsertRoomInContent(content, input);
-					await writeMarkdownFile(host, file, result.content);
+					await writeMarkdownFile(host, file, result.content, content);
 					events.trigger("dungeon-room-upserted", {
 						target: "file",
 						file,
@@ -1663,7 +1666,7 @@ export function createLonelogApi(host: LonelogApiHost): {
 				async addStatusInFile(file: TFile, roomId: string, status: string): Promise<LonelogApiMutationResult<string>> {
 					const content = await readMarkdownFile(host, file);
 					const result = api.dungeon.mutate.addStatusInContent(content, roomId, status);
-					await writeMarkdownFile(host, file, result.content);
+					await writeMarkdownFile(host, file, result.content, content);
 					return result;
 				},
 				removeStatusInContent(content: string, roomId: string, status: string): LonelogApiMutationResult<string> {
@@ -1690,7 +1693,7 @@ export function createLonelogApi(host: LonelogApiHost): {
 				async removeStatusInFile(file: TFile, roomId: string, status: string): Promise<LonelogApiMutationResult<string>> {
 					const content = await readMarkdownFile(host, file);
 					const result = api.dungeon.mutate.removeStatusInContent(content, roomId, status);
-					await writeMarkdownFile(host, file, result.content);
+					await writeMarkdownFile(host, file, result.content, content);
 					return result;
 				},
 				addExitInContent(content: string, roomId: string, exit: string): LonelogApiMutationResult<string> {
@@ -1717,7 +1720,7 @@ export function createLonelogApi(host: LonelogApiHost): {
 				async addExitInFile(file: TFile, roomId: string, exit: string): Promise<LonelogApiMutationResult<string>> {
 					const content = await readMarkdownFile(host, file);
 					const result = api.dungeon.mutate.addExitInContent(content, roomId, exit);
-					await writeMarkdownFile(host, file, result.content);
+					await writeMarkdownFile(host, file, result.content, content);
 					return result;
 				},
 				removeExitInContent(content: string, roomId: string, exit: string): LonelogApiMutationResult<string> {
@@ -1744,7 +1747,7 @@ export function createLonelogApi(host: LonelogApiHost): {
 				async removeExitInFile(file: TFile, roomId: string, exit: string): Promise<LonelogApiMutationResult<string>> {
 					const content = await readMarkdownFile(host, file);
 					const result = api.dungeon.mutate.removeExitInContent(content, roomId, exit);
-					await writeMarkdownFile(host, file, result.content);
+					await writeMarkdownFile(host, file, result.content, content);
 					return result;
 				},
 			},
@@ -1828,7 +1831,7 @@ export function createLonelogApi(host: LonelogApiHost): {
 						updated: false,
 						inserted: true,
 					};
-					await writeMarkdownFile(host, file, result.content);
+					await writeMarkdownFile(host, file, result.content, content);
 					events.trigger("resources-inventory-appended", {
 						target: "file",
 						file,
@@ -1855,7 +1858,7 @@ export function createLonelogApi(host: LonelogApiHost): {
 				async setInventoryItemInFile(file: TFile, input: LonelogApiInventoryTagInput): Promise<LonelogApiMutationResult<string>> {
 					const content = await readMarkdownFile(host, file);
 					const result = api.resources.mutate.setInventoryItemInContent(content, input);
-					await writeMarkdownFile(host, file, result.content);
+					await writeMarkdownFile(host, file, result.content, content);
 					events.trigger("resources-inventory-mutated", {
 						target: "file",
 						file,
@@ -1882,7 +1885,7 @@ export function createLonelogApi(host: LonelogApiHost): {
 				async adjustInventoryItemInFile(file: TFile, input: LonelogApiInventoryDeltaInput): Promise<LonelogApiMutationResult<string>> {
 					const content = await readMarkdownFile(host, file);
 					const result = api.resources.mutate.adjustInventoryItemInContent(content, input);
-					await writeMarkdownFile(host, file, result.content);
+					await writeMarkdownFile(host, file, result.content, content);
 					events.trigger("resources-inventory-mutated", {
 						target: "file",
 						file,
@@ -1909,7 +1912,7 @@ export function createLonelogApi(host: LonelogApiHost): {
 				async updateInventoryPropertiesInFile(file: TFile, input: LonelogApiInventoryPropertyMutationInput): Promise<LonelogApiMutationResult<string>> {
 					const content = await readMarkdownFile(host, file);
 					const result = api.resources.mutate.updateInventoryPropertiesInContent(content, input);
-					await writeMarkdownFile(host, file, result.content);
+					await writeMarkdownFile(host, file, result.content, content);
 					events.trigger("resources-inventory-mutated", {
 						target: "file",
 						file,
@@ -1943,7 +1946,7 @@ export function createLonelogApi(host: LonelogApiHost): {
 				async moveInventoryItemInFile(file: TFile, input: LonelogApiInventoryMoveInput): Promise<LonelogApiMutationResult<string>> {
 					const content = await readMarkdownFile(host, file);
 					const result = api.resources.mutate.moveInventoryItemInContent(content, input);
-					await writeMarkdownFile(host, file, result.content);
+					await writeMarkdownFile(host, file, result.content, content);
 					events.trigger("resources-inventory-mutated", {
 						target: "file",
 						file,
@@ -1966,7 +1969,7 @@ export function createLonelogApi(host: LonelogApiHost): {
 				async upsertWealthInFile(file: TFile, input: LonelogApiWealthCurrencyInput): Promise<LonelogApiMutationResult<string>> {
 					const content = await readMarkdownFile(host, file);
 					const result = upsertWealthInContent(content, input);
-					await writeMarkdownFile(host, file, result.content);
+					await writeMarkdownFile(host, file, result.content, content);
 					events.trigger("resources-wealth-upserted", {
 						target: "file",
 						file,
@@ -2031,7 +2034,7 @@ export function createLonelogApi(host: LonelogApiHost): {
 				async createEncounterInFile(file: TFile): Promise<LonelogApiMutationResult<string>> {
 					const content = await readMarkdownFile(host, file);
 					const result = api.combat.mutate.createEncounterInContent(content);
-					await writeMarkdownFile(host, file, result.content);
+					await writeMarkdownFile(host, file, result.content, content);
 					events.trigger("combat-encounter-created", {
 						target: "file",
 						file,
@@ -2041,7 +2044,7 @@ export function createLonelogApi(host: LonelogApiHost): {
 				},
 				addCombatantInContent(content: string, input: LonelogApiCombatantInput): LonelogApiMutationResult<string> {
 					const tag = serializeCombatantTag(input);
-					const result = appendBeforeLastCombatClosing(content, tag);
+					const result = addLineToLastEncounter(content, tag);
 					events.trigger("combat-combatant-added", {
 						target: "content",
 						tag,
@@ -2051,7 +2054,7 @@ export function createLonelogApi(host: LonelogApiHost): {
 				async addCombatantInFile(file: TFile, input: LonelogApiCombatantInput): Promise<LonelogApiMutationResult<string>> {
 					const content = await readMarkdownFile(host, file);
 					const result = api.combat.mutate.addCombatantInContent(content, input);
-					await writeMarkdownFile(host, file, result.content);
+					await writeMarkdownFile(host, file, result.content, content);
 					events.trigger("combat-combatant-added", {
 						target: "file",
 						file,
@@ -2068,7 +2071,7 @@ export function createLonelogApi(host: LonelogApiHost): {
 				async addCombatantToEncounterInFile(file: TFile, encounterId: string, input: LonelogApiCombatantInput): Promise<LonelogApiMutationResult<string>> {
 					const content = await readMarkdownFile(host, file);
 					const result = api.combat.mutate.addCombatantToEncounterInContent(content, encounterId, input);
-					await writeMarkdownFile(host, file, result.content);
+					await writeMarkdownFile(host, file, result.content, content);
 					events.trigger("combat-combatant-added", { target: "file", file, tag: result.value });
 					return result;
 				},
@@ -2080,7 +2083,7 @@ export function createLonelogApi(host: LonelogApiHost): {
 				async updateCombatantInFile(file: TFile, encounterId: string, input: LonelogApiCombatantUpdateInput): Promise<LonelogApiMutationResult<string>> {
 					const content = await readMarkdownFile(host, file);
 					const result = api.combat.mutate.updateCombatantInContent(content, encounterId, input);
-					await writeMarkdownFile(host, file, result.content);
+					await writeMarkdownFile(host, file, result.content, content);
 					events.trigger("combat-combatant-updated", { target: "file", file, tag: result.value });
 					return result;
 				},
@@ -2092,13 +2095,13 @@ export function createLonelogApi(host: LonelogApiHost): {
 				async removeCombatantInFile(file: TFile, encounterId: string, name: string): Promise<LonelogApiMutationResult<string>> {
 					const content = await readMarkdownFile(host, file);
 					const result = api.combat.mutate.removeCombatantInContent(content, encounterId, name);
-					await writeMarkdownFile(host, file, result.content);
+					await writeMarkdownFile(host, file, result.content, content);
 					events.trigger("combat-combatant-removed", { target: "file", file, name });
 					return result;
 				},
 				advanceRoundInContent(content: string, round: number): LonelogApiMutationResult<string> {
 					const roundLine = serializeCombatRoundLine(round);
-					const result = appendBeforeLastCombatClosing(content, roundLine);
+					const result = addLineToLastEncounter(content, roundLine);
 					events.trigger("combat-round-advanced", {
 						target: "content",
 						roundLine,
@@ -2108,7 +2111,7 @@ export function createLonelogApi(host: LonelogApiHost): {
 				async advanceRoundInFile(file: TFile, round: number): Promise<LonelogApiMutationResult<string>> {
 					const content = await readMarkdownFile(host, file);
 					const result = api.combat.mutate.advanceRoundInContent(content, round);
-					await writeMarkdownFile(host, file, result.content);
+					await writeMarkdownFile(host, file, result.content, content);
 					events.trigger("combat-round-advanced", {
 						target: "file",
 						file,
@@ -2125,7 +2128,7 @@ export function createLonelogApi(host: LonelogApiHost): {
 				async advanceRoundInEncounterInFile(file: TFile, encounterId: string, round: number): Promise<LonelogApiMutationResult<string>> {
 					const content = await readMarkdownFile(host, file);
 					const result = api.combat.mutate.advanceRoundInEncounterInContent(content, encounterId, round);
-					await writeMarkdownFile(host, file, result.content);
+					await writeMarkdownFile(host, file, result.content, content);
 					events.trigger("combat-round-advanced", { target: "file", file, roundLine: result.value });
 					return result;
 				},
@@ -2146,7 +2149,7 @@ export function createLonelogApi(host: LonelogApiHost): {
 				async closeEncounterInFile(file: TFile): Promise<LonelogApiMutationResult<string>> {
 					const content = await readMarkdownFile(host, file);
 					const result = api.combat.mutate.closeEncounterInContent(content);
-					await writeMarkdownFile(host, file, result.content);
+					await writeMarkdownFile(host, file, result.content, content);
 					events.trigger("combat-encounter-closed", {
 						target: "file",
 						file,
@@ -2162,7 +2165,7 @@ export function createLonelogApi(host: LonelogApiHost): {
 				async closeEncounterByIdInFile(file: TFile, encounterId: string): Promise<LonelogApiMutationResult<string>> {
 					const content = await readMarkdownFile(host, file);
 					const result = api.combat.mutate.closeEncounterByIdInContent(content, encounterId);
-					await writeMarkdownFile(host, file, result.content);
+					await writeMarkdownFile(host, file, result.content, content);
 					events.trigger("combat-encounter-closed", { target: "file", file, block: result.value });
 					return result;
 				},
@@ -2214,7 +2217,7 @@ export function createLonelogApi(host: LonelogApiHost): {
 					async upsertInFile(file: TFile, input: LonelogApiProgressTagInput): Promise<LonelogApiMutationResult<string>> {
 						const content = await readMarkdownFile(host, file);
 						const result = upsertProgressInContent(content, input);
-						await writeMarkdownFile(host, file, result.content);
+						await writeMarkdownFile(host, file, result.content, content);
 						events.trigger("progress-mutated", {
 							target: "file",
 							file,
@@ -2288,7 +2291,7 @@ export function createLonelogApi(host: LonelogApiHost): {
 				async appendEntryToFile(file: TFile, input: LonelogApiPartylogEntryInput): Promise<LonelogApiMutationResult<string>> {
 					const content = await readMarkdownFile(host, file);
 					const result = appendPartylogEntryToContent(content, input);
-					await writeMarkdownFile(host, file, result.content);
+					await writeMarkdownFile(host, file, result.content, content);
 					events.trigger("partylog-entry-appended", {
 						target: "file",
 						file,
@@ -2306,7 +2309,7 @@ export function createLonelogApi(host: LonelogApiHost): {
 				async appendEntryToBlockInFile(file: TFile, blockIndex: number, input: LonelogApiPartylogEntryInput): Promise<LonelogApiMutationResult<string>> {
 					const content = await readMarkdownFile(host, file);
 					const result = api.partylog.mutate.appendEntryToBlockInContent(content, blockIndex, input);
-					await writeMarkdownFile(host, file, result.content);
+					await writeMarkdownFile(host, file, result.content, content);
 					events.trigger("partylog-entry-appended", { target: "file", file, entry: result.value, input });
 					return result;
 				},
@@ -2324,7 +2327,7 @@ export function createLonelogApi(host: LonelogApiHost): {
 					const content = await readMarkdownFile(host, file);
 					const tag = serializePartylogTag(input);
 					const result = appendRawPartylogLineToContent(content, tag);
-					await writeMarkdownFile(host, file, result.content);
+					await writeMarkdownFile(host, file, result.content, content);
 					events.trigger("partylog-tag-appended", {
 						target: "file",
 						file,
@@ -2342,72 +2345,72 @@ export function createLonelogApi(host: LonelogApiHost): {
 				async appendTagToBlockInFile(file: TFile, blockIndex: number, input: LonelogApiPartylogTagInput): Promise<LonelogApiMutationResult<string>> {
 					const content = await readMarkdownFile(host, file);
 					const result = api.partylog.mutate.appendTagToBlockInContent(content, blockIndex, input);
-					await writeMarkdownFile(host, file, result.content);
+					await writeMarkdownFile(host, file, result.content, content);
 					events.trigger("partylog-tag-appended", { target: "file", file, tag: result.value, input });
 					return result;
 				},
 				upsertGoalInContent(content: string, input: LonelogApiPartylogTagInput, blockIndex?: number): LonelogApiMutationResult<string> {
 					const tag = serializePartylogTag({ ...input, type: "goal" });
-					const result = upsertRawPartylogLineInBlockContent(content, blockIndex, tag, new RegExp(`^\\[Goal:${escapeRegex(input.name ?? "")}(?:\\||\\])`, "i"));
+					const result = upsertRawPartylogLineInBlockContent(content, blockIndex, tag, partylogTagRegex("Goal", input.name));
 					events.trigger("partylog-tag-mutated", { target: "content", tag, action: "upsert-goal" });
 					return result;
 				},
 				async upsertGoalInFile(file: TFile, input: LonelogApiPartylogTagInput, blockIndex?: number): Promise<LonelogApiMutationResult<string>> {
 					const content = await readMarkdownFile(host, file);
 					const result = api.partylog.mutate.upsertGoalInContent(content, input, blockIndex);
-					await writeMarkdownFile(host, file, result.content);
+					await writeMarkdownFile(host, file, result.content, content);
 					events.trigger("partylog-tag-mutated", { target: "file", file, tag: result.value, action: "upsert-goal" });
 					return result;
 				},
 				upsertQuestInContent(content: string, input: LonelogApiPartylogTagInput, blockIndex?: number): LonelogApiMutationResult<string> {
 					const tag = serializePartylogTag({ ...input, type: "quest" });
-					const result = upsertRawPartylogLineInBlockContent(content, blockIndex, tag, new RegExp(`^\\[Quest:${escapeRegex(input.name ?? "")}(?:\\||\\])`, "i"));
+					const result = upsertRawPartylogLineInBlockContent(content, blockIndex, tag, partylogTagRegex("Quest", input.name));
 					events.trigger("partylog-tag-mutated", { target: "content", tag, action: "upsert-quest" });
 					return result;
 				},
 				async upsertQuestInFile(file: TFile, input: LonelogApiPartylogTagInput, blockIndex?: number): Promise<LonelogApiMutationResult<string>> {
 					const content = await readMarkdownFile(host, file);
 					const result = api.partylog.mutate.upsertQuestInContent(content, input, blockIndex);
-					await writeMarkdownFile(host, file, result.content);
+					await writeMarkdownFile(host, file, result.content, content);
 					events.trigger("partylog-tag-mutated", { target: "file", file, tag: result.value, action: "upsert-quest" });
 					return result;
 				},
 				upsertFactionInContent(content: string, input: LonelogApiPartylogTagInput, blockIndex?: number): LonelogApiMutationResult<string> {
 					const tag = serializePartylogTag({ ...input, type: "faction" });
-					const result = upsertRawPartylogLineInBlockContent(content, blockIndex, tag, new RegExp(`^\\[Faction:${escapeRegex(input.name ?? "")}(?:\\||\\])`, "i"));
+					const result = upsertRawPartylogLineInBlockContent(content, blockIndex, tag, partylogTagRegex("Faction", input.name));
 					events.trigger("partylog-tag-mutated", { target: "content", tag, action: "upsert-faction" });
 					return result;
 				},
 				async upsertFactionInFile(file: TFile, input: LonelogApiPartylogTagInput, blockIndex?: number): Promise<LonelogApiMutationResult<string>> {
 					const content = await readMarkdownFile(host, file);
 					const result = api.partylog.mutate.upsertFactionInContent(content, input, blockIndex);
-					await writeMarkdownFile(host, file, result.content);
+					await writeMarkdownFile(host, file, result.content, content);
 					events.trigger("partylog-tag-mutated", { target: "file", file, tag: result.value, action: "upsert-faction" });
 					return result;
 				},
 				upsertThreadInContent(content: string, input: LonelogApiPartylogTagInput, blockIndex?: number): LonelogApiMutationResult<string> {
 					const tag = serializePartylogTag({ ...input, type: "thread" });
-					const result = upsertRawPartylogLineInBlockContent(content, blockIndex, tag, new RegExp(`^\\[Thread:${escapeRegex(input.name ?? "")}(?:\\||\\])`, "i"));
+					const result = upsertRawPartylogLineInBlockContent(content, blockIndex, tag, partylogTagRegex("Thread", input.name));
 					events.trigger("partylog-tag-mutated", { target: "content", tag, action: "upsert-thread" });
 					return result;
 				},
 				async upsertThreadInFile(file: TFile, input: LonelogApiPartylogTagInput, blockIndex?: number): Promise<LonelogApiMutationResult<string>> {
 					const content = await readMarkdownFile(host, file);
 					const result = api.partylog.mutate.upsertThreadInContent(content, input, blockIndex);
-					await writeMarkdownFile(host, file, result.content);
+					await writeMarkdownFile(host, file, result.content, content);
 					events.trigger("partylog-tag-mutated", { target: "file", file, tag: result.value, action: "upsert-thread" });
 					return result;
 				},
 				upsertPartyInContent(content: string, input: LonelogApiPartylogTagInput, blockIndex?: number): LonelogApiMutationResult<string> {
 					const tag = serializePartylogTag({ ...input, type: "party" });
-					const result = upsertRawPartylogLineInBlockContent(content, blockIndex, tag, /^\[Party:/i);
+					const result = upsertRawPartylogLineInBlockContent(content, blockIndex, tag, partylogTagRegex("Party"));
 					events.trigger("partylog-tag-mutated", { target: "content", tag, action: "upsert-party" });
 					return result;
 				},
 				async upsertPartyInFile(file: TFile, input: LonelogApiPartylogTagInput, blockIndex?: number): Promise<LonelogApiMutationResult<string>> {
 					const content = await readMarkdownFile(host, file);
 					const result = api.partylog.mutate.upsertPartyInContent(content, input, blockIndex);
-					await writeMarkdownFile(host, file, result.content);
+					await writeMarkdownFile(host, file, result.content, content);
 					events.trigger("partylog-tag-mutated", { target: "file", file, tag: result.value, action: "upsert-party" });
 					return result;
 				},

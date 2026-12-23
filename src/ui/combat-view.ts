@@ -3,6 +3,7 @@ import { NotationParser, ParsedCombatEncounter, ParsedCombatant } from "../utils
 import { t } from "../i18n/i18n";
 import { getParserOptions, subscribeToSettingsChange } from "../settings";
 import type LonelogPlugin from "../main";
+import { clearForRedraw, openAtLine } from "./view-helpers";
 
 export const COMBAT_VIEW_TYPE = "lonelog-combat-view";
 
@@ -40,6 +41,8 @@ export class CombatTrackerView extends ItemView {
 		this.update();
 	}
 
+	private shownFile: TFile | null = null;
+
 	private update() {
 		const refreshId = ++this.lastRefreshId;
 		const activeFile = this.app.workspace.getActiveFile();
@@ -57,7 +60,8 @@ export class CombatTrackerView extends ItemView {
 		// Use the vault to read file content since it might not be the active leaf's editor
 		void this.app.vault.read(activeFile).then((content) => {
 			if (refreshId !== this.lastRefreshId) return;
-			this.contentEl.empty();
+			clearForRedraw(this.contentEl, this.shownFile === activeFile);
+			this.shownFile = activeFile;
 
 			const options = this.plugin ? getParserOptions(this.plugin.settings) : undefined;
 			const elements = NotationParser.parse(content, options);
@@ -161,9 +165,6 @@ export class CombatTrackerView extends ItemView {
 	}
 
 	private async jumpToLine(file: TFile, line: number) {
-		const leaf = this.app.workspace.getMostRecentLeaf();
-		if (leaf) {
-			await leaf.openFile(file, { eState: { line } });
-		}
+		await openAtLine(this.app, file, line, this.leaf);
 	}
 }

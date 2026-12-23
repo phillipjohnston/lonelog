@@ -7,6 +7,7 @@ import { ItemView, WorkspaceLeaf, TFile } from "obsidian";
 import { NotationParser, ParsedElements, ParsedItem } from "../utils/parser";
 import { t } from "../i18n/i18n";
 import { getParserOptions, subscribeToSettingsChange } from "../settings";
+import { clearForRedraw, openAtLine } from "./view-helpers";
 import type LonelogPlugin from "../main";
 
 export const RESOURCE_VIEW_TYPE = "lonelog-resource-view";
@@ -61,11 +62,12 @@ export class ResourceStatusView extends ItemView {
 			return;
 		}
 
+		const sameNote = this.currentFile === activeFile;
 		this.currentFile = activeFile;
 		const content = await this.app.vault.read(activeFile);
 		if (refreshId !== this.lastRefreshId) return;
 
-		container.empty();
+		clearForRedraw(container, sameNote);
 		const options = this.plugin ? getParserOptions(this.plugin.settings) : undefined;
 		this.elements = NotationParser.parse(content, options);
 
@@ -150,15 +152,6 @@ export class ResourceStatusView extends ItemView {
 	}
 
 	private jumpToLine(line: number): void {
-		if (!this.currentFile) return;
-
-		const leaf = this.app.workspace.getLeaf(false);
-		void leaf.openFile(this.currentFile).then(() => {
-			const editor = this.app.workspace.activeEditor?.editor;
-			if (editor) {
-				editor.setCursor({ line, ch: 0 });
-				editor.scrollIntoView({ from: { line, ch: 0 }, to: { line, ch: 0 } }, true);
-			}
-		});
+		void openAtLine(this.app, this.currentFile, line, this.leaf);
 	}
 }

@@ -8,6 +8,7 @@ import {
 	PartylogTimelineEntry,
 } from "../utils/partylog-parser";
 import { ParsedEntity, ParsedSession, ParsedThread, partitionArchivedEntities } from "../utils/parser";
+import { clearForRedraw, openAtLine } from "./view-helpers";
 
 export const PARTYLOG_DASHBOARD_VIEW_TYPE = "lonelog-partylog-dashboard";
 
@@ -68,9 +69,9 @@ export class PartylogDashboardView extends ItemView {
 	async refresh(): Promise<void> {
 		const refreshId = ++this.lastRefreshId;
 		const container = this.contentEl;
-		container.empty();
 
 		if (!this.plugin.settings.enablePartylogAddon) {
+			container.empty();
 			container.createEl("h1", { text: t("views.partylog-dashboard-title") });
 			container.createEl("p", { text: t("views.partylog-addon-disabled") });
 			return;
@@ -78,6 +79,7 @@ export class PartylogDashboardView extends ItemView {
 
 		const activeFile = this.app.workspace.getActiveFile();
 		if (!activeFile) {
+			container.empty();
 			container.createDiv({
 				text: t("views.no-active-file"),
 				cls: "lonelog-empty-state",
@@ -85,10 +87,12 @@ export class PartylogDashboardView extends ItemView {
 			return;
 		}
 
+		const sameNote = this.currentFile === activeFile;
 		this.currentFile = activeFile;
 		const content = await this.app.vault.read(activeFile);
 		// A newer refresh would add everything a second time
 		if (refreshId !== this.lastRefreshId) return;
+		clearForRedraw(container, sameNote);
 		const parsed = PartylogParser.parse(content, getParserOptions(this.plugin.settings));
 
 		this.renderHeader(container, activeFile.basename, parsed);
@@ -728,7 +732,6 @@ export class PartylogDashboardView extends ItemView {
 			if (metaParts.length > 0) {
 				row.createDiv({ text: metaParts.join(" · "), cls: "ll-thread-state" });
 			}
-			row.createDiv({ text: entry.text, cls: "ll-thread-state" });
 		});
 	}
 
@@ -765,19 +768,7 @@ export class PartylogDashboardView extends ItemView {
 	}
 
 	private jumpToLine(line: number): void {
-		if (!this.currentFile) return;
-
-		const leaf = this.app.workspace.getLeaf(false);
-		void leaf.openFile(this.currentFile).then(() => {
-			const editor = this.app.workspace.activeEditor?.editor;
-			if (editor) {
-				editor.setCursor({ line, ch: 0 });
-				editor.scrollIntoView(
-					{ from: { line, ch: 0 }, to: { line, ch: 0 } },
-					true
-				);
-			}
-		});
+		void openAtLine(this.app, this.currentFile, line, this.leaf);
 	}
 
 	private createStatCard(container: HTMLElement, label: string, value: string): void {

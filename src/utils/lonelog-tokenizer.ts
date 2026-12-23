@@ -80,7 +80,7 @@ const RESULT_ARROW_RE = /->/g;
 
 /** Bracket tag pattern — supports multi-line and inline update suffix like [Clock:Name 0/6 ->2/6] or [Track:Name 1.5/10] */
 const BRACKET_TAG_RE = /\[(?:#?(?:N|L|PC|Thread|E|Clock|Track|Timer|F|R|Inv|Wealth|Party|Faction|Goal|Quest|Loot|Advance|OOC)):[^\]]*(?:->\s*[\d./]+)?\]/g;
-const MULTILINE_TAG_START_RE = /\[(#?(?:N|L|PC|Thread|E|Clock|Track|Timer|F|R|Inv|Wealth|Party|Faction|Goal|Quest|Loot|Advance|OOC)):/i;
+const MULTILINE_TAG_START_RE = /\[(#?(?:N|L|PC|Thread|E|Clock|Track|Timer|F|R|Inv|Wealth|Party|Faction|Goal|Quest|Loot|Advance|OOC)):/g;
 
 function getTagTokenType(tagText: string): TokenType {
 	if (tagText.startsWith("[F:") || tagText.startsWith("[#F:")) return "foe";
@@ -99,24 +99,11 @@ function buildInlineTagTokens(lineText: string): InlineTokenMatch[] {
 		const tagText = match[0];
 		const type = getTagTokenType(tagText);
 
-		if (tagText.includes("->")) {
-			const arrowIndex = tagText.indexOf("->");
-			inlineTokens.push({
-				start: match.index,
-				end: match.index + arrowIndex,
-				type,
-			});
-			inlineTokens.push({
-				start: match.index + arrowIndex + 2,
-				end: match.index + tagText.length,
-				type,
-			});
-		} else {
-			inlineTokens.push({
-				start: match.index,
-				end: match.index + tagText.length,
-				type,
-			});
+		// The arrows in a tag get their own color, so the tag is split at each one
+		let start = 0;
+		for (const part of tagText.split("->")) {
+			if (part) inlineTokens.push({ start: match.index + start, end: match.index + start + part.length, type });
+			start += part.length + 2;
 		}
 	}
 
@@ -126,6 +113,8 @@ function buildInlineTagTokens(lineText: string): InlineTokenMatch[] {
 function buildLineTokens(lineText: string, lineType: TokenType | null, inlineTokens: InlineTokenMatch[]): Token[] {
 	const tokens: Token[] = [];
 	inlineTokens.sort((a, b) => a.start - b.start);
+	// Overlapping tokens would show their text twice in reading view
+	inlineTokens = inlineTokens.filter((token, index) => index === 0 || token.start >= inlineTokens[index - 1]!.end);
 
 	if (lineType) {
 		let pos = 0;
@@ -204,7 +193,7 @@ function tokenizeStandaloneLine(lineText: string, options?: ParserOptions): Toke
 		}
 	}
 
-	if (!lineType && options?.enableCustomSessionSceneRules) {
+	if (!lineType && trimmed.startsWith("#")) {
 		if (parseSessionHeaderLine(trimmed, options)) {
 			lineType = "header";
 		} else if (parseSceneHeaderLine(trimmed, options)) {
@@ -296,11 +285,10 @@ export function tokenizeLines(lines: string[], options?: ParserOptions): Token[]
 			continue;
 		}
 
-		const startMatch = MULTILINE_TAG_START_RE.exec(lineText);
-		const openingIndex = startMatch?.index ?? -1;
-		const closingIndex = openingIndex >= 0 ? lineText.indexOf("]", openingIndex) : -1;
+		// Only the last tag of a line can continue on the next one
+		const openingIndex = [...lineText.matchAll(MULTILINE_TAG_START_RE)].pop()?.index ?? -1;
 
-		if (openingIndex >= 0 && closingIndex === -1) {
+		if (openingIndex >= 0 && !lineText.includes("]", openingIndex)) {
 			const tokens: Token[] = [];
 			if (openingIndex > 0) {
 				tokens.push(...tokenizeStandaloneLine(lineText.slice(0, openingIndex), options));

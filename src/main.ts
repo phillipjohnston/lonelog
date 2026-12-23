@@ -317,7 +317,7 @@ export default class LonelogPlugin extends Plugin {
 
 		this.addCommand({
 			id: "insert-reference",
-			name: t("commands.insert-reference"),
+			name: t("commands.insert-reference-tag"),
 			editorCallback: (editor) => {
 				NotationCommands.insertReference(editor, this.settings);
 			},

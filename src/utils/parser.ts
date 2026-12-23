@@ -89,7 +89,8 @@ export interface ParsedSceneHeader {
 }
 
 const ISO_DATE_RE = /\b(\d{4}-\d{2}-\d{2})\b/;
-const STANDARD_SCENE_ID_SOURCE = "(?:T\\d+-S\\d+(?:\\.\\d+|[a-z]+)?|S\\d+(?:\\.\\d+|[a-z]+)?|[A-Z\\d][A-Z\\d.-]*)";
+// Other IDs need a digit, or "### A dark room" would be scene "A"
+const STANDARD_SCENE_ID_SOURCE = "(?:T\\d+-S\\d+(?:\\.\\d+|[a-z]+)?|S\\d+(?:\\.\\d+|[a-z]+)?|(?=[A-Z.-]*\\d)[A-Z\\d][A-Z\\d.-]*)";
 
 function escapeRegExp(value: string): string {
 	return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -374,6 +375,11 @@ export interface ParsedElements {
 	combat: ParsedCombatEncounter[];
 }
 
+/** The state a tag ends up with: "Open->Closed" is "Closed". */
+export function latestState(state: string | undefined): string {
+	return (state ?? "").split(/->|→/).pop()?.trim() ?? "";
+}
+
 export class NotationParser {
 	private static cache: {
 		content: string;
@@ -541,7 +547,7 @@ export class NotationParser {
 			if (!match[1]) continue;
 			const name = match[1].trim();
 			// A mention without a state, such as "[#Thread:Name]", doesn't change it
-			const state = match[3]?.trim();
+			const state = latestState(match[3]);
 
 			const lineNum = this.getLineNumber(content, match.index);
 
@@ -584,7 +590,7 @@ export class NotationParser {
 			const exitsStr = parts[2] || "";
 
 			// Handle status (including +prefix for adding)
-			let newStatuses = statusPart.split(",").map(s => s.trim()).filter(s => s);
+			const newStatuses = statusPart.split(",").map(s => latestState(s)).filter(s => s);
 
 			const lineNum = this.getLineNumber(content, match.index);
 
@@ -1146,7 +1152,9 @@ export class NotationParser {
 
 			parts.forEach(part => {
 				// Match "Gold 10" or "Gold+5" or "Gold 10->15"
-				const m = part.match(/^([^+\-\s>]+)\s*([+\-\d>→].*)$/);
+				const m = part.match(/^([^+\-\s>]+)\s*([+\-\d>→].*)$/)
+					// or a name with spaces, such as "Gold Pieces 10"
+					?? part.match(/^(.*[^\s\d+\->])\s+((?:[+-]?\d|->|→).*)$/);
 				if (m && m[1] && m[2]) {
 					const currency = m[1].trim();
 					let value = m[2].trim().replace("→", "->");
@@ -1569,9 +1577,24 @@ export class NotationParser {
 	 * Get line number from character index
 	 */
 	private static getLineNumber(content: string, index: number): number {
-		const upToIndex = content.substring(0, index);
-		return upToIndex.split("\n").length - 1;
+		// Called for every tag, so remember where the lines start
+		if (this.lineStarts?.content !== content) {
+			const starts = [0];
+			for (let at = content.indexOf("\n"); at !== -1; at = content.indexOf("\n", at + 1)) starts.push(at + 1);
+			this.lineStarts = { content, starts };
+		}
+		const { starts } = this.lineStarts;
+		let low = 0;
+		let high = starts.length - 1;
+		while (low < high) {
+			const middle = Math.ceil((low + high) / 2);
+			if (starts[middle]! <= index) low = middle;
+			else high = middle - 1;
+		}
+		return low;
 	}
+
+	private static lineStarts: { content: string; starts: number[] } | null = null;
 
 	/**
 	 * Get all entity names for auto-completion

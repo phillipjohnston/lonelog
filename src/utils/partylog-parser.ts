@@ -8,6 +8,9 @@ import {
 	ParsedSession,
 	ParsedThread,
 	ParserOptions,
+	latestState,
+	parseSceneHeaderLine,
+	parseSessionHeaderLine,
 } from "./parser";
 import { TableDefinition, TableResolver } from "./table-resolver";
 
@@ -241,10 +244,16 @@ interface PartylogParseState {
 
 const TAG_RE = /\[(#?(?:N|L|PC|Thread|E|Clock|Track|Timer|F|R|Inv|Wealth|Party|Faction|Goal|Quest|Loot|Advance|OOC)):[^\]]*\]/g;
 
+/** A YAML value without the quotes around it. */
+function unquote(value: string | undefined): string {
+	const trimmed = (value ?? "").trim();
+	return /^(["']).*\1$/.exec(trimmed) ? trimmed.slice(1, -1).replace(/\\"/g, '"') : trimmed;
+}
+
 export class PartylogParser {
 	static parse(content: string, options?: ParserOptions): PartylogParsedDocument {
 		const base = NotationParser.parse(content, options);
-		const parsedBlocks = this.parsePartylog(content);
+		const parsedBlocks = this.parsePartylog(content, options);
 		const roster = this.buildRoster(parsedBlocks.timeline, parsedBlocks.dialogue);
 
 		return {
@@ -281,7 +290,7 @@ export class PartylogParser {
 		};
 	}
 
-	private static parsePartylog(content: string): PartylogParseState & { blockCount: number } {
+	private static parsePartylog(content: string, options?: ParserOptions): PartylogParseState & { blockCount: number } {
 		const lines = content.split("\n");
 		const state: PartylogParseState = {
 			timeline: [],
@@ -303,6 +312,8 @@ export class PartylogParser {
 		};
 		let inPartylogBlock = false;
 		let blockCount = 0;
+		let maxSessionNumber = 0;
+		let sceneCount = 0;
 		let context: PartylogSceneContext = {};
 		let activeGenerator: PartylogGeneratorBlock | null = null;
 		let activeNarrative: { lineStart: number; lines: string[]; context: PartylogSceneContext } | null = null;
@@ -311,10 +322,13 @@ export class PartylogParser {
 			const line = lines[index] ?? "";
 			const trimmed = line.trim();
 
-			const sessionMatch = /^##\s+Session\s+(\d+)(.*)$/i.exec(line);
-			if (sessionMatch?.[1]) {
+			const session = parseSessionHeaderLine(line, options);
+			if (session) {
+				const sessionNumber = session.number ?? maxSessionNumber + 1;
+				maxSessionNumber = Math.max(maxSessionNumber, sessionNumber);
+				sceneCount = 0;
 				context = {
-					sessionNumber: parseInt(sessionMatch[1], 10),
+					sessionNumber,
 					sceneNumber: undefined,
 					sceneContext: undefined,
 					interludeTitle: undefined,
@@ -362,30 +376,18 @@ export class PartylogParser {
 				};
 			}
 
-			if (!sessionEndMatch) {
-				const richSceneMatch = /^###\s+([A-Z\d.-]+)\s*\*([^*]*)\*/.exec(line);
-				if (richSceneMatch?.[1]) {
-					context = {
-						...context,
-						sceneNumber: richSceneMatch[1],
-						sceneContext: richSceneMatch[2]?.trim() || "Scene",
-						interludeTitle: undefined,
-						currentInterlude: undefined,
-						currentSessionEnd: undefined,
-					};
-				} else {
-					const simpleSceneMatch = /^###\s+([A-Z\d.-]+)(?:\s+(.*))?$/.exec(line);
-					if (simpleSceneMatch?.[1]) {
-						context = {
-							...context,
-							sceneNumber: simpleSceneMatch[1],
-							sceneContext: simpleSceneMatch[2]?.trim() || "Scene",
-							interludeTitle: undefined,
-							currentInterlude: undefined,
-							currentSessionEnd: undefined,
-						};
-					}
-				}
+			// The same rules as for the scene list, so that both show the same scenes
+			const scene = sessionEndMatch ? null : parseSceneHeaderLine(line, options);
+			if (scene) {
+				sceneCount += 1;
+				context = {
+					...context,
+					sceneNumber: scene.number ?? `S${sceneCount}`,
+					sceneContext: scene.context,
+					interludeTitle: undefined,
+					currentInterlude: undefined,
+					currentSessionEnd: undefined,
+				};
 			}
 
 			if (!inPartylogBlock && /^```partylog\b/i.test(trimmed)) {
@@ -395,23 +397,13 @@ export class PartylogParser {
 				continue;
 			}
 
-			if (inPartylogBlock && trimmed.startsWith("```")) {
-				inPartylogBlock = false;
-				activeGenerator = null;
-				continue;
-			}
-
-			if (!inPartylogBlock) continue;
-			if (trimmed === "") {
-				activeGenerator = null;
-				continue;
-			}
-
+			const isFence = trimmed.startsWith("```");
 			if (activeNarrative) {
-				if (/^(---\\|-{3,})$/.test(trimmed)) {
+				// A narrative that isn't closed ends with its block
+				if (isFence || /^(---\\|-{3,})$/.test(trimmed)) {
 					state.narrativeBlocks.push({
 						lineStart: activeNarrative.lineStart,
-						lineEnd: index,
+						lineEnd: isFence ? index - 1 : index,
 						text: activeNarrative.lines.join("\n").trim(),
 						sessionNumber: activeNarrative.context.sessionNumber,
 						sceneNumber: activeNarrative.context.sceneNumber,
@@ -422,6 +414,18 @@ export class PartylogParser {
 				} else {
 					activeNarrative.lines.push(line);
 				}
+				if (!isFence) continue;
+			}
+
+			if (inPartylogBlock && isFence) {
+				inPartylogBlock = false;
+				activeGenerator = null;
+				continue;
+			}
+
+			if (!inPartylogBlock) continue;
+			if (trimmed === "") {
+				activeGenerator = null;
 				continue;
 			}
 
@@ -733,16 +737,25 @@ export class PartylogParser {
 		const parts = payload.split("|").map((part) => part.trim()).filter(Boolean);
 		parts.forEach((part) => {
 			const separatorMatch = /^([^:]+):(.*)$/.exec(part);
-			const numericDeltaMatch = /^([^:+-]+)([+-].+)$/.exec(part);
+			// "Gold-20" and "Gold 100-20", but not "Reputation well-known"
+			const deltaMatch = /^(.+?)\s*([+-]\d+(?:\.\d+)?)$/.exec(part);
+			// "Healing Potions 3"
+			const amountMatch = /^(.*[^\d\s])\s+([\d.]+)$/;
 			let key = part;
 			let value = part;
 
 			if (separatorMatch?.[1]) {
 				key = separatorMatch[1].trim();
 				value = separatorMatch[2]?.trim() || "";
-			} else if (numericDeltaMatch?.[1]) {
-				key = numericDeltaMatch[1].trim();
-				value = numericDeltaMatch[2]?.trim() || "";
+			} else if (deltaMatch?.[1]) {
+				const base = amountMatch.exec(deltaMatch[1]);
+				key = (base?.[1] ?? deltaMatch[1]).trim();
+				const before = Number(base?.[2] ?? state.partyResources.get(key)?.value ?? NaN);
+				const delta = Number(deltaMatch[2]);
+				// Without a known amount, show the change itself
+				value = Number.isNaN(before) ? deltaMatch[2] ?? "" : String(parseFloat((before + delta).toFixed(4)));
+			} else if (amountMatch.exec(part)) {
+				[, key = part, value = ""] = amountMatch.exec(part) ?? [];
 			} else {
 				const words = part.split(/\s+/);
 				key = words.shift()?.trim() || part;
@@ -756,7 +769,7 @@ export class PartylogParser {
 				firstMention: line,
 				lastMention: line,
 			};
-			existing.value = value || existing.value;
+			existing.value = latestState(value) || existing.value;
 			existing.mentions.push(line);
 			existing.lastMention = line;
 			state.partyResources.set(key, existing);
@@ -808,13 +821,13 @@ export class PartylogParser {
 		const targetMap = type === "goal" ? state.goals : state.quests;
 		const existing = targetMap.get(name) ?? {
 			name,
-			state: parts[0] || "Open",
+			state: latestState(parts[0]) || "Open",
 			type,
 			mentions: [],
 			firstMention: line,
 			lastMention: line,
 		};
-		existing.state = parts[0] || existing.state;
+		existing.state = latestState(parts[0]) || existing.state;
 		existing.mentions.push(line);
 		existing.lastMention = line;
 		targetMap.set(name, existing);
@@ -890,7 +903,9 @@ export class PartylogParser {
 	private static parseDiceSemantics(text: string, outcome?: string): PartylogDiceSemantics {
 		const comparisonMatch = /(\S+)\s*(>=|<=|≥|≤|vs)\s*(\S+)/i.exec(text);
 		const contextTagMatch = /\[([^\]]+)\]/.exec(text);
-		const resultCodeMatch = outcome ? /^(S|F|Hit|Miss|Success|Fail)\b/i.exec(outcome.trim()) : null;
+		const resultCodeMatch = (outcome ? /^(S|F|Hit|Miss|Success|Fail)\b/i.exec(outcome.trim()) : null)
+			// The dice roller writes it after the result: "2d6 vs 8=11 S"
+			?? /=.*\s([SF])$/.exec(text.trim());
 
 		return {
 			comparison: comparisonMatch
@@ -1036,11 +1051,11 @@ export class PartylogParser {
 			if (listMatch && currentKey) {
 				const existing = result[currentKey];
 				if (Array.isArray(existing)) {
-					existing.push(listMatch[1]?.trim() || "");
+					existing.push(unquote(listMatch[1]));
 				} else if (typeof existing === "string" && existing.length > 0) {
-					result[currentKey] = [existing, listMatch[1]?.trim() || ""];
+					result[currentKey] = [existing, unquote(listMatch[1])];
 				} else {
-					result[currentKey] = [listMatch[1]?.trim() || ""];
+					result[currentKey] = [unquote(listMatch[1])];
 				}
 				continue;
 			}
@@ -1049,8 +1064,7 @@ export class PartylogParser {
 			if (!pairMatch?.[1]) continue;
 
 			currentKey = pairMatch[1].trim();
-			const value = pairMatch[2]?.trim() || "";
-			result[currentKey] = value;
+			result[currentKey] = unquote(pairMatch[2]);
 		}
 
 		return result;
