@@ -3,8 +3,9 @@
  * Displays and manages all progress elements (clocks, tracks, timers)
  */
 
-import { ItemView, TFile, WorkspaceLeaf } from "obsidian";
+import { ItemView, Notice, TFile, WorkspaceLeaf } from "obsidian";
 import { NotationParser, ParsedProgress } from "../utils/parser";
+import { changeProgress } from "../utils/progress-tag";
 import { getParserOptions, subscribeToSettingsChange } from "../settings";
 import type LonelogPlugin from "../main";
 
@@ -225,64 +226,30 @@ export class ProgressTrackerView extends ItemView {
 		});
 	}
 
-	/**
-	 * Format a number for display: drops unnecessary trailing zeros
-	 * but preserves fractional precision (e.g. 1.5 stays "1.5", 2 stays "2").
-	 */
-	private formatNumber(value: number): string {
-		return Number.isInteger(value) ? value.toString() : parseFloat(value.toFixed(4)).toString();
-	}
-
 	private async updateProgress(
 		item: ParsedProgress,
 		delta: number
 	): Promise<void> {
 		if (!this.currentFile) return;
 
-		const content = await this.app.vault.read(this.currentFile);
-		const lines = content.split("\n");
-
-		// Find and update the line
-		if (item.line < lines.length) {
-			const line = lines[item.line];
-			if (!line) return;
-			const newCurrent = Math.max(0, parseFloat((item.current + delta).toFixed(4)));
-
-			let newLine: string;
-			if (item.type === "clock") {
-				// [E:Name X/Y]
-				newLine = line.replace(
-					/\[E:([^\]]+)\s+(\d+)\/(\d+)\]/,
-					`[E:$1 ${newCurrent}/$3]`
-				);
-			} else if (item.type === "track") {
-				if (item.max !== undefined) {
-					// [Track:Name X/Y] — supports fractional values
-					newLine = line.replace(
-						/\[Track:([^\]]+)\s+([\d.]+)\/([\d.]+)\]/,
-						`[Track:$1 ${this.formatNumber(newCurrent)}/$3]`
-					);
-				} else {
-					// [Track:Name X] — no max
-					newLine = line.replace(
-						/\[Track:([^\]]+)\s+([\d.]+)\]/,
-						`[Track:$1 ${this.formatNumber(newCurrent)}]`
-					);
-				}
-			} else {
-				// [Timer:Name X]
-				newLine = line.replace(
-					/\[Timer:([^\]]+)\s+(\d+)\]/,
-					`[Timer:$1 ${newCurrent}]`
-				);
+		let found = false;
+		await this.app.vault.process(this.currentFile, (data) => {
+			const lines = data.split("\n");
+			// The line can have moved since the panel was drawn. The panel
+			// shows the last tag with a name, so look for it from the end.
+			const candidates = [item.line, ...lines.map((_, index) => lines.length - 1 - index)];
+			for (const index of candidates) {
+				const changed = changeProgress(lines[index] ?? "", item.type, item.name, delta);
+				if (changed === null) continue;
+				found = true;
+				lines[index] = changed;
+				return lines.join("\n");
 			}
+			return data;
+		});
+		if (!found) new Notice(`Could not find "${item.name}" in the note.`);
 
-			lines[item.line] = newLine;
-			await this.app.vault.modify(this.currentFile, lines.join("\n"));
-
-			// Refresh view
-			void this.refresh();
-		}
+		void this.refresh();
 	}
 
 	async onClose(): Promise<void> {

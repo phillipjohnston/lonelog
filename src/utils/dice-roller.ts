@@ -3,6 +3,11 @@
  * Handles parsing and rolling of standard RPG dice notation (ndm + mod)
  */
 
+import { findDice } from "./dice-expression";
+
+/** More dice than this are a typo, and rolling them would freeze Obsidian while typing. */
+export const MAX_DICE = 1000;
+
 export interface RollResult {
 	notation: string;
 	total: number;
@@ -46,6 +51,10 @@ export class DiceRoller {
 		// Remove context tags [...] before parsing dice to prevent them from interfering
 		const cleanWithoutContext = clean.replace(/\[.*?\]/g, "");
 
+		// Keep, drop and explode need the advanced roller. Without it, the 3 in
+		// "4d6kh3" would count as a modifier.
+		if (/d(?:\d+|f)[!kd]/.test(cleanWithoutContext)) return null;
+
 		// Use a unified regex to find dice pools (e.g., 2d6, 4df) or static modifiers (e.g., +5, -2)
 		const tokenRegex = /([+-]?)(?:(\d*)d(\d+|f)|(\d+))/gi;
 
@@ -57,7 +66,7 @@ export class DiceRoller {
 		let foundAny = false;
 
 		// We need to stop parsing dice/mods when we hit a comparison operator
-		const compMatch = /(.+?)(vs|>=|<=|≥|≤)(\d+)/.exec(cleanWithoutContext);
+		const compMatch = /(.+?)(vs|>=|<=|≥|≤|>|<)[a-z]*(\d+)/.exec(cleanWithoutContext);
 		const expressionPart = (compMatch && compMatch[1]) ? compMatch[1] : cleanWithoutContext;
 
 		while ((match = tokenRegex.exec(expressionPart)) !== null) {
@@ -69,6 +78,7 @@ export class DiceRoller {
 				const sidesRaw = match[3];
 				const isFate = sidesRaw.toLowerCase() === "f";
 				const sides = isFate ? "f" : parseInt(sidesRaw);
+				if (sides === 0 || rolls.length + count > MAX_DICE) return null;
 
 				if (rolls.length === 0) firstSides = sides;
 
@@ -102,6 +112,10 @@ export class DiceRoller {
 				success = total >= target;
 			} else if (op === "<=" || op === "≤") {
 				success = total <= target;
+			} else if (op === ">") {
+				success = total > target;
+			} else if (op === "<") {
+				success = total < target;
 			}
 
 			comparison = { operator: op, target, success };
@@ -124,176 +138,82 @@ export class DiceRoller {
 	}
 
 	/**
-	 * Extracts a dice notation from a Lonelog line (d:, ?, tbl:, or gen:)
-	 * Example: "d: 2d6 + 4 -> 10" returns "2d6+4"
-	 * Example: "? Is it rain? (d6=6)" returns "d6"
+	 * Extracts the dice notation from a Lonelog line, without earlier results.
+	 * Example: "d: 2d6 + 4 -> 10" returns "2d6 + 4"
+	 * Example: "? Are there 3 guards? (d6=6)" returns "d6"
 	 * Example: "tbl: d100=42" returns "d100"
 	 */
 	static extractNotation(line: string): string | null {
-		// First, try the standard prefixes (anchored to start of line or with space prefix)
-		// Use non-greedy (.*?) followed by optional -> outcome or end of string
-		const dMatch = /^\s*(?:d:|\?|tbl:|gen:)\s*(.*?)(?:\s*->|$)/i.exec(line);
-		let basePart: string | null = null;
-
-		if (dMatch && dMatch[1]) {
-			basePart = dMatch[1].trim();
-		} else {
-			// Look for indented label lines: "  Apariencia: d3"
-			// Stop before ->, =, or end of line
-			const labelMatch = /^\s*([^:([]+):\s*(.*?)(?:\s*(?:->|=)|$)/.exec(line);
-			if (labelMatch && labelMatch[1] && labelMatch[2]) {
-				basePart = labelMatch[2].trim();
-			} else {
-				// Otherwise, look for complex dice notation
-				const complexDiceMatch = /((?:\d*d(?:\d+|f)|[+-]\s*\d+)(?:\s*(?:[+-]|vs|>=|<=|≥|≤)\s*(?:\d*d(?:\d+|f)|\d+))*(\s*[SF])?)/i.exec(line);
-				basePart = complexDiceMatch && complexDiceMatch[1] ? complexDiceMatch[1] : null;
-			}
-		}
-
-		if (!basePart) return null;
-
-		// Clean up: strip existing results (=...) to get pure notation(s)
-		const segments = basePart.split(/,\s+(?=\d*d(?:\d+|f))/i);
-		const notations = segments.map(seg => {
-			const eqIndex = seg.indexOf("=");
-			return eqIndex !== -1 ? seg.substring(0, eqIndex).trim() : seg.trim();
-		});
-
-		return notations.join(", ");
+		const rolls = findDice(line.split("->")[0] ?? "");
+		return rolls.length > 0 ? rolls.map((roll) => roll.notation).join(", ") : null;
 	}
 
 	/**
 	 * Formats a roll result back into the line, replacing or appending the result.
+	 * Text around the roll stays as it is.
 	 *
 	 * Standard mode  → "d: 2d6=9"
 	 * Detail mode    → "d: 4d6=6,5,4,2  (High=6) (Low=2)"
 	 *
 	 * If detailMode labels are empty strings, that annotation is omitted.
-	 * The previous result (everything after "=") is replaced if already present.
 	 */
 	static formatResult(
 		line: string,
 		result: RollResult,
 		options: DiceFormatOptions & { tableOutcome?: string } = {}
 	): string {
-		const {
-			detailMode = false,
-			highLabel = "High",
-			showHigh = true,
-			lowLabel = "Low",
-			showLow = true,
-			tableOutcome
-		} = options;
-
-		// 1. Identify the prefix (d:, ?, etc.) OR a Label:
-		const dMatch = /^\s*(d:|\?|tbl:|gen:)\s*/i.exec(line);
-		let prefix = dMatch ? dMatch[0] : "";
-
-		// If no standard prefix, check if it's a Label: format
-		if (!prefix) {
-			const labelMatch = /^(\s*[^:([]+:\s*)/i.exec(line);
-			if (labelMatch) prefix = labelMatch[0];
-		}
-
-		// Strip any existing outcome (everything after ->)
 		const arrowIndex = line.indexOf("->");
-		const lineToProcess = arrowIndex !== -1 ? line.substring(0, arrowIndex) : line;
-		const contentAfterPrefix = lineToProcess.substring(prefix.length);
+		const content = arrowIndex !== -1 ? line.substring(0, arrowIndex) : line;
+		const rolls = findDice(content);
 
-		// 2. Split into segments by comma followed by a new notation
-		const segments = contentAfterPrefix.split(/,\s+(?=\d*d(?:\d+|f))/i);
-
-		// 3. Process each segment
-		const formattedSegments = segments.map((seg, idx) => {
-			// Extract pure notation from this segment
-			const eqIndex = seg.indexOf("=");
-			const notation = eqIndex !== -1 ? seg.substring(0, eqIndex).trim() : seg.trim();
-
-			// If we only have one segment and a result was provided, use it directly
-			// to avoid re-rolling (preserves the exact rolls and supports advanced rollers)
-			let rollResult: RollResult | null = null;
-			if (segments.length === 1 && result) {
-				rollResult = result;
+		let finalLine = "";
+		let position = 0;
+		for (const roll of rolls) {
+			// With one roll, use the result provided instead of rolling again
+			const rollResult = rolls.length === 1
+				? result
+				: options.roller ? options.roller(roll.notation) : DiceRoller.roll(roll.notation);
+			finalLine += content.slice(position, roll.start);
+			if (rollResult) {
+				const { value, flag } = DiceRoller.formatValue(rollResult, options);
+				finalLine += `${roll.head}=${value}${roll.tail}${flag}`;
 			} else {
-				rollResult = options.roller ? options.roller(notation) : DiceRoller.roll(notation);
+				finalLine += content.slice(roll.start, roll.end);
 			}
-
-			if (!rollResult) return seg;
-
-			const isFate = rollResult.sides === "f";
-
-			// Format the result suffix for this specific roll
-			let resultSuffix: string;
-			if (detailMode && rollResult.rolls.length > 0) {
-				let suffix: string;
-
-				if (isFate) {
-					// Fate display: symbols (+, -, 0)
-					suffix = rollResult.rolls.map(r => r === 1 ? "+" : r === -1 ? "-" : "0").join(",");
-				} else {
-					const sorted = [...rollResult.rolls].sort((a, b) => b - a);
-					suffix = sorted.join(",");
-
-					// Add annotations (High/Low) - only for non-Fate dice
-					const annotations: string[] = [];
-					if (showHigh && highLabel !== "") annotations.push(`${highLabel}=${sorted[0]}`);
-					if (showLow && lowLabel !== "") {
-						const lastVal = sorted[sorted.length - 1];
-						if (lastVal !== undefined) annotations.push(`${lowLabel}=${lastVal}`);
-					}
-
-					if (annotations.length > 0) {
-						suffix += "  (" + annotations.join(") (") + ")";
-					}
-				}
-
-				// Final calculation display
-				const totalStr = (isFate && rollResult.total >= 0) ? `+${rollResult.total}` : String(rollResult.total);
-
-				if (rollResult.modifier !== 0 || rollResult.rolls.length > 1 || rollResult.comparison) {
-					const modLabel = rollResult.modifier >= 0 ? `+${rollResult.modifier}` : `${rollResult.modifier}`;
-					const modPart = rollResult.modifier !== 0 ? ` (${modLabel})` : "";
-
-					let calculation = `${suffix}${modPart} = ${totalStr}`;
-
-					if (rollResult.comparison) {
-						const flag = rollResult.comparison.success ? "S" : "F";
-						calculation += ` ${flag}`;
-					} else if (rollResult.forceFlag) {
-						calculation += ` ${rollResult.forceFlag}`;
-					}
-
-					resultSuffix = calculation;
-				} else {
-					resultSuffix = totalStr;
-					if (rollResult.forceFlag) resultSuffix += ` ${rollResult.forceFlag}`;
-				}
-			} else {
-				// Standard view: just the total and optional flag
-				const totalStr = (isFate && rollResult.total >= 0) ? `+${rollResult.total}` : String(rollResult.total);
-				resultSuffix = totalStr;
-
-				if (rollResult.comparison) {
-					resultSuffix += ` ${rollResult.comparison.success ? "S" : "F"}`;
-				} else if (rollResult.forceFlag) {
-					resultSuffix += ` ${rollResult.forceFlag}`;
-				}
-			}
-
-			return `${notation}=${resultSuffix}`;
-		});
-
-		let finalLine = `${prefix}${formattedSegments.join(", ")}`;
-
-		// If we have a table outcome, add it (replacing any original outcome since we stripped it above)
-		if (tableOutcome) {
-			finalLine += ` -> ${tableOutcome}`;
-		} else if (arrowIndex !== -1) {
-			// Restore the original outcome if we didn't have a new table outcome
-			finalLine += ` ${line.substring(arrowIndex)}`;
+			position = roll.end;
 		}
+		finalLine += content.slice(position);
 
-		return finalLine;
+		// A table outcome replaces the old one; otherwise the old one stays
+		if (options.tableOutcome) return `${finalLine.trimEnd()} -> ${options.tableOutcome}`;
+		return arrowIndex !== -1 ? `${finalLine.trimEnd()} ${line.substring(arrowIndex)}` : finalLine;
+	}
+
+	private static formatValue(rollResult: RollResult, options: DiceFormatOptions): { value: string; flag: string } {
+		const { detailMode = false, highLabel = "High", showHigh = true, lowLabel = "Low", showLow = true } = options;
+		const isFate = rollResult.sides === "f";
+		const total = isFate && rollResult.total >= 0 ? `+${rollResult.total}` : String(rollResult.total);
+		const flag = rollResult.comparison
+			? (rollResult.comparison.success ? " S" : " F")
+			: rollResult.forceFlag ? ` ${rollResult.forceFlag}` : "";
+
+		const showDetail = detailMode && rollResult.rolls.length > 0
+			&& (rollResult.modifier !== 0 || rollResult.rolls.length > 1 || rollResult.comparison !== undefined);
+		if (!showDetail) return { value: total, flag };
+
+		let dice: string;
+		if (isFate) {
+			dice = rollResult.rolls.map((r) => (r === 1 ? "+" : r === -1 ? "-" : "0")).join(",");
+		} else {
+			const sorted = [...rollResult.rolls].sort((a, b) => b - a);
+			const annotations: string[] = [];
+			if (showHigh && highLabel !== "") annotations.push(`(${highLabel}=${sorted[0]})`);
+			if (showLow && lowLabel !== "") annotations.push(`(${lowLabel}=${sorted[sorted.length - 1]})`);
+			dice = sorted.join(",") + (annotations.length > 0 ? `  ${annotations.join(" ")}` : "");
+		}
+		const { modifier } = rollResult;
+		const modifierPart = modifier === 0 ? "" : ` (${modifier > 0 ? "+" : ""}${modifier})`;
+		return { value: `${dice}${modifierPart} = ${total}`, flag };
 	}
 
 	/**

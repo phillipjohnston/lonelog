@@ -32,7 +32,9 @@ export class CombatTrackerView extends ItemView {
 		this.registerEvent(
 			this.app.workspace.on("active-leaf-change", () => this.update())
 		);
-		this.registerEvent(this.app.vault.on("modify", () => this.update()));
+		this.registerEvent(this.app.vault.on("modify", (file) => {
+			if (file === this.app.workspace.getActiveFile()) this.update();
+		}));
 		subscribeToSettingsChange(this, this.plugin, () => this.update());
 
 		this.update();

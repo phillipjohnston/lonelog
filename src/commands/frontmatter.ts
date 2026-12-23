@@ -1,5 +1,6 @@
 import { App, TFile, Notice } from "obsidian";
 import { LonelogSettings } from "../settings";
+import { localToday } from "../utils/date";
 
 interface LonelogFrontmatter {
     title?: string;
@@ -16,13 +17,23 @@ interface LonelogFrontmatter {
     [key: string]: string | number | boolean | undefined | string[]; 
 }
 
+/**
+ * Whether `last_update` is out of date. Only for notes set up by this plugin,
+ * which have it already: other notes can have a `start_date` too.
+ */
+export function needsLastUpdate(frontmatter: Record<string, unknown> | undefined, today: string): boolean {
+	if (!frontmatter || !("last_update" in frontmatter)) return false;
+	if (!("ruleset" in frontmatter) && !("lonelog" in frontmatter)) return false;
+	return frontmatter.last_update !== today;
+}
+
 export class FrontmatterCommands {
     /**
      * Injects the default Lonelog properties into the active file's frontmatter.
      */
     static async initializeNote(app: App, file: TFile, settings: LonelogSettings): Promise<void> {
         try {
-            const today = new Date().toISOString().split("T")[0]; // YYYY-MM-DD
+            const today = localToday();
 
             await app.fileManager.processFrontMatter(file, (frontmatter: LonelogFrontmatter) => {
                 // We don't overwrite existing values if they are already set

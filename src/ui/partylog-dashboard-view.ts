@@ -63,7 +63,10 @@ export class PartylogDashboardView extends ItemView {
 		return Promise.resolve();
 	}
 
+	private lastRefreshId = 0;
+
 	async refresh(): Promise<void> {
+		const refreshId = ++this.lastRefreshId;
 		const container = this.contentEl;
 		container.empty();
 
@@ -84,6 +87,8 @@ export class PartylogDashboardView extends ItemView {
 
 		this.currentFile = activeFile;
 		const content = await this.app.vault.read(activeFile);
+		// A newer refresh would add everything a second time
+		if (refreshId !== this.lastRefreshId) return;
 		const parsed = PartylogParser.parse(content, getParserOptions(this.plugin.settings));
 
 		this.renderHeader(container, activeFile.basename, parsed);

@@ -4,16 +4,51 @@
  * Uses shared tokenizer for consistent highlighting across modes.
  */
 
-import { App, MarkdownPostProcessorContext, TFile } from "obsidian";
+import { App, MarkdownPostProcessorContext, Notice, TFile } from "obsidian";
 import { tokenizeLines, getTokenClass, Token } from "./lonelog-tokenizer";
 import { DiceRoller } from "./dice-roller";
 import { CardRoller } from "./card-roller";
 import { TableResolver } from "./table-resolver";
 import { RollManager } from "./roll-manager";
+import { findSourceLine } from "./source-line";
 import { LonelogSettings, getParserOptions } from "../settings";
 
 function asString(value: unknown): string {
 	return typeof value === "string" ? value : typeof value === "number" || typeof value === "boolean" ? String(value) : "";
+}
+
+/**
+ * Change the line of the note that a rendered line came from. `change` gets the
+ * line without a prefix such as "> ", and returns the new one, or null to leave
+ * the note alone.
+ */
+async function changeSourceLine(
+	app: App,
+	ctx: MarkdownPostProcessorContext,
+	blockEl: HTMLElement,
+	rawLine: string,
+	lineIndexInBlock: number | null,
+	change: (text: string, lines: string[], index: number) => string | null
+): Promise<void> {
+	const section = ctx.getSectionInfo(blockEl);
+	const file = app.vault.getAbstractFileByPath(ctx.sourcePath);
+	if (!section || !(file instanceof TFile)) return;
+
+	let found = false;
+	await app.vault.process(file, (data) => {
+		const lines = data.split("\n");
+		const expected = lineIndexInBlock === null ? undefined : section.lineStart + lineIndexInBlock;
+		const index = findSourceLine(lines, rawLine, section, expected);
+		if (index === null) return data;
+		found = true;
+		const line = lines[index] ?? "";
+		const start = line.lastIndexOf(rawLine.trim());
+		const changed = change(line.slice(start), lines, index);
+		if (changed === null) return data;
+		lines[index] = line.slice(0, start) + changed;
+		return lines.join("\n");
+	});
+	if (!found) new Notice("The note has changed since it was displayed, or has this line twice. Nothing was rolled.");
 }
 
 /**
@@ -27,7 +62,7 @@ function renderLine(
 	tokens: Token[],
 	container: HTMLElement,
 	ctx: MarkdownPostProcessorContext,
-	lineIndexInBlock: number, // 0 if not in a code block
+	lineIndexInBlock: number | null, // null if not in a code block
 	blockEl: HTMLElement // The element that defines the context for line number mapping
 ): void {
 	const lineEl = container.createDiv({ cls: "ll-line" });
@@ -57,66 +92,24 @@ function renderLine(
 			isIndented)
 	) {
 		const notation = DiceRoller.extractNotation(rawLine);
-		if (notation) {
+		if (notation && RollManager.canRoll(notation, settings)) {
 			const btn = lineEl.createSpan({
 				cls: "lonelog-dice-widget",
 				text: "🎲",
 				attr: { title: `Roll ${notation} (inserts result)`, role: "button", tabindex: "0" },
 			});
 
-			const doRoll = async (): Promise<void> => {
-				const section = ctx.getSectionInfo(blockEl);
-				if (!section) return;
-
-				const file = app.vault.getAbstractFileByPath(ctx.sourcePath);
-				if (!(file instanceof TFile)) return;
-
-				// absoluteLineNum: section start + offset + current line within the block
-				const absoluteLineNum = section.lineStart + lineIndexInBlock;
-
-					const content = asString(await app.vault.read(file));
-				const docLines = content.split("\n");
-				const rawLineAtRoll = docLines[absoluteLineNum];
-				if (rawLineAtRoll === undefined) return;
-
-				const tables = TableResolver.parseTables(content);
-					const isGenHeader = asString(rawLineAtRoll).trimStart().toLowerCase().startsWith("gen:");
-				
-				const lineChanges = new Map<number, string>();
-
-				if (isGenHeader) {
-					let currentIdx = absoluteLineNum + 1;
-					while (currentIdx < docLines.length) {
-						const nextLineText = docLines[currentIdx];
-						if (nextLineText === undefined) {
-							currentIdx++;
-							continue;
-						}
-						if (nextLineText.startsWith(" ") || nextLineText.startsWith("\t")) {
-							const newLine = RollManager.processLine(nextLineText, settings, tables);
-							if (newLine !== nextLineText) lineChanges.set(currentIdx, newLine);
-						} else if (nextLineText.trim() === "") {
-							// skip
-						} else {
-							break;
-						}
-						currentIdx++;
-					}
-				} else {
-					const newLine = RollManager.processLine(rawLineAtRoll, settings, tables);
-					if (newLine !== rawLineAtRoll) lineChanges.set(absoluteLineNum, newLine);
+			const doRoll = () => changeSourceLine(app, ctx, blockEl, rawLine, lineIndexInBlock, (text, lines, index) => {
+				const tables = TableResolver.parseTables(lines.join("\n"));
+				if (!text.toLowerCase().startsWith("gen:")) return RollManager.processLine(text, settings, tables);
+				// A generator rolls the indented lines below it
+				for (let i = index + 1; i < lines.length; i++) {
+					const line = lines[i] ?? "";
+					if (/^\s+\S/.test(line)) lines[i] = RollManager.processLine(line, settings, tables);
+					else if (line.trim() !== "") break;
 				}
-
-				if (lineChanges.size === 0) return;
-
-				await app.vault.process(file, (data) => {
-					const lines = data.split("\n");
-					lineChanges.forEach((newText, idx) => {
-						if (idx < lines.length) lines[idx] = newText;
-					});
-					return lines.join("\n");
-				});
-			};
+				return text;
+			});
 
 			btn.addEventListener("click", (e) => {
 				e.stopPropagation();
@@ -143,30 +136,9 @@ function renderLine(
 				attr: { title: `Draw ${notation}`, role: "button", tabindex: "0" },
 			});
 
-			const doDraw = async (): Promise<void> => {
-				const section = ctx.getSectionInfo(blockEl);
-				if (!section) return;
-
-				const file = app.vault.getAbstractFileByPath(ctx.sourcePath);
-				if (!(file instanceof TFile)) return;
-
-				const absoluteLineNum = section.lineStart + lineIndexInBlock;
-
-				const content = await app.vault.read(file);
-				const docLines = content.split("\n");
-				const rawLineAtRoll = docLines[absoluteLineNum];
-				if (rawLineAtRoll === undefined) return;
-
-				const newLineText = CardRoller.processLine(rawLineAtRoll, settings.inlineCardDescriptions);
-				
-				if (newLineText && newLineText !== rawLineAtRoll) {
-					await app.vault.process(file, (data) => {
-						const lines = data.split("\n");
-						if (absoluteLineNum < lines.length) lines[absoluteLineNum] = newLineText;
-						return lines.join("\n");
-					});
-				}
-			};
+			const doDraw = () => changeSourceLine(app, ctx, blockEl, rawLine, lineIndexInBlock, (text) =>
+				CardRoller.processLine(text, settings.inlineCardDescriptions)
+			);
 
 			btn.addEventListener("click", (e) => {
 				e.stopPropagation();
@@ -233,12 +205,16 @@ function processTarget(
 	settings: LonelogSettings,
 	ctx: MarkdownPostProcessorContext
 ): void {
+	// Rendering replaces the content by its text, which would remove links,
+	// images, checkboxes and nested lists. Leave anything but plain text alone.
+	if (Array.from(target.children).some((child) => child.tagName !== "BR")) return;
+
 	// Only process if the text content starts with a Lonelog symbol or contains inline tags
 	const text = typeof target.innerText === "string" ? target.innerText : target.textContent ?? "";
 	const trimmed = text.trimStart();
 	
 	// Fast check: does it look like Lonelog?
-	const isLonelog = /^[?@d:]|=>|->|\[\w+:/.test(trimmed);
+	const isLonelog = /^(?:[?@]|d:)|=>|->|\[#?\w+:/.test(trimmed);
 	if (!isLonelog) return;
 
 	// We'll replace the content with rendered Lonelog lines
@@ -250,9 +226,7 @@ function processTarget(
 	target.addClass("ll-global-container");
 	
 	rawLines.forEach((line, idx) => {
-		// For global elements, we don't have a simple "index in block".
-		// We'll pass 0 and rely on sectionInfo for the start.
-		// Note: SectionInfo for a paragraph returns the line index of the paragraph.
-		renderLine(app, settings, line, tokenLines[idx] || [], target, ctx, 0, target);
+		// The section can be a whole list, so the line is looked up by its text
+		renderLine(app, settings, line, tokenLines[idx] || [], target, ctx, null, target);
 	});
 }

@@ -317,7 +317,7 @@ function processLineDecorations(
 		} else {
 			// standard dice roller
 			const notation = DiceRoller.extractNotation(lineText);
-			if (notation && DiceRoller.roll(notation) !== null) {
+			if (notation && RollManager.canRoll(notation, settings)) {
 				decorations.push({
 					from: line.to,
 					to: line.to,

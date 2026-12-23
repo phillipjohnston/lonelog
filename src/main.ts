@@ -19,6 +19,8 @@ import { lonelogBlockProcessor, lonelogGlobalProcessor } from "./utils/reading-h
 import { lonelogEditorPlugin } from "./utils/editor-highlighter";
 import { createLonelogApi, type LonelogApi } from "./api";
 import { NotationParser } from "./utils/parser";
+import { localToday } from "./utils/date";
+import { needsLastUpdate } from "./commands/frontmatter";
 
 export default class LonelogPlugin extends Plugin {
 	settings: LonelogSettings;
@@ -100,16 +102,6 @@ export default class LonelogPlugin extends Plugin {
 			(leaf) => new PartylogDashboardView(leaf, this)
 		);
 
-		// Detach all views
-		this.app.workspace.detachLeavesOfType(PROGRESS_VIEW_TYPE);
-		this.app.workspace.detachLeavesOfType(THREAD_VIEW_TYPE);
-		this.app.workspace.detachLeavesOfType(SCENE_NAV_TYPE);
-		this.app.workspace.detachLeavesOfType(DASHBOARD_VIEW_TYPE);
-		this.app.workspace.detachLeavesOfType(COMBAT_VIEW_TYPE);
-		this.app.workspace.detachLeavesOfType(DUNGEON_VIEW_TYPE);
-		this.app.workspace.detachLeavesOfType(RESOURCE_VIEW_TYPE);
-		this.app.workspace.detachLeavesOfType(PARTYLOG_DASHBOARD_VIEW_TYPE);
-
 		// Register auto-completion
 		this.autoComplete = new LonelogAutoComplete(this.app, this);
 		this.registerEditorSuggest(this.autoComplete);
@@ -141,24 +133,15 @@ export default class LonelogPlugin extends Plugin {
 
 				if (!this.settings.autoUpdateLastUpdate) return;
 
-				// Ensure it's a markdown file
+				// Only the note being worked on, not one that a sync just changed
 				if (!(file instanceof TFile) || file.extension !== "md") return;
+				if (file !== this.app.workspace.getActiveFile()) return;
 
-				// Use metadataCache to see if it's a Lonelog note
-				const cache = this.app.metadataCache.getFileCache(file);
-				if (!cache || !cache.frontmatter) return;
-
-				const fm = cache.frontmatter;
-				// Check if it looks like a Lonelog note (has ruleset, start_date or lonelog tags)
-				if (fm.ruleset !== undefined || fm.start_date !== undefined || fm.lonelog !== undefined) {
-					const today = new Date().toISOString().split("T")[0];
-					if (fm.last_update !== today) {
-						// Update the frontmatter
-						await this.app.fileManager.processFrontMatter(file, (frontmatter: Record<string, string | number | boolean | undefined>) => {
-							frontmatter.last_update = today;
-						});
-					}
-				}
+				const today = localToday();
+				if (!needsLastUpdate(this.app.metadataCache.getFileCache(file)?.frontmatter, today)) return;
+				await this.app.fileManager.processFrontMatter(file, (frontmatter: Record<string, unknown>) => {
+					frontmatter.last_update = today;
+				});
 			})
 		);
 

@@ -1,6 +1,7 @@
-import { App, Editor, Modal, Setting } from "obsidian";
+import { App, Editor, Modal, Notice, Setting, getFrontMatterInfo, parseYaml, stringifyYaml } from "obsidian";
 import { DEFAULT_SETTINGS, getParserOptions, type LonelogSettings } from "../settings";
 import { parseSceneHeaderLine, parseSessionHeaderLine } from "../utils/parser";
+import { localToday } from "../utils/date";
 
 /**
  * Render a user-configurable template string replacing {{placeholders}} and
@@ -30,6 +31,31 @@ export function renderTemplateText(
 		text: rendered.split(cursorToken).join(""),
 		cursorOffset: { line: lineOffset, ch: chOffset },
 	};
+}
+
+/**
+ * Add properties to the note. Existing ones keep their values and formatting.
+ * Returns false if the note's properties can't be read.
+ */
+export function insertProperties(editor: Editor, properties: Record<string, string>): boolean {
+	const { exists, frontmatter, to } = getFrontMatterInfo(editor.getValue());
+	if (!exists) {
+		editor.replaceRange(`---\n${stringifyYaml(properties)}---\n`, { line: 0, ch: 0 });
+		return true;
+	}
+	let present: unknown;
+	try {
+		present = parseYaml(frontmatter) ?? {};
+	} catch {
+		return false;
+	}
+	if (typeof present !== "object" || Array.isArray(present)) return false;
+	const missing = Object.fromEntries(Object.entries(properties).filter(([key]) => !(key in (present as object))));
+	if (Object.keys(missing).length > 0) {
+		const separator = frontmatter === "" || frontmatter.endsWith("\n") ? "" : "\n";
+		editor.replaceRange(separator + stringifyYaml(missing), editor.offsetToPos(to));
+	}
+	return true;
 }
 
 // Campaign Header Modal and related types
@@ -314,28 +340,18 @@ export class TemplateCommands {
 	 */
 	static insertCampaignHeader(app: App, editor: Editor): void {
 		new CampaignHeaderModal(app, (data) => {
-			const today = new Date().toISOString().split("T")[0];
+			const today = localToday();
 
-			const yaml = `---
-title: ${data.title}
-ruleset: ${data.ruleset}
-genre: ${data.genre}
-player: ${data.player}
-pcs: ${data.pcs}
-start_date: ${today}
-last_update: ${today}
-tools: 
-themes: 
-tone: 
-notes: 
----
-
-# ${data.title}
-
-`;
-
-			// Insert at beginning of document
-			editor.replaceRange(yaml, { line: 0, ch: 0 });
+			const properties = {
+				title: data.title, ruleset: data.ruleset, genre: data.genre, player: data.player, pcs: data.pcs,
+				start_date: today, last_update: today, tools: "", themes: "", tone: "", notes: "",
+			};
+			if (!insertProperties(editor, properties)) {
+				new Notice("The properties of this note are not valid, so nothing was inserted.");
+				return;
+			}
+			const { contentStart } = getFrontMatterInfo(editor.getValue());
+			editor.replaceRange(`\n# ${data.title}\n\n`, editor.offsetToPos(contentStart));
 		}).open();
 	}
 
@@ -366,7 +382,7 @@ notes:
 	 */
 	static insertSessionHeader(editor: Editor, settings?: LonelogSettings): void {
 		const sessionNum = this.getNextSessionNumber(editor, settings);
-		const today = new Date().toISOString().split("T")[0] ?? "";
+		const today = localToday();
 		const rawTemplate =
 			settings?.sessionHeaderTemplate && settings.sessionHeaderTemplate.trim().length > 0
 				? settings.sessionHeaderTemplate
@@ -440,7 +456,9 @@ notes:
 			const suffix = flashbackMatch[2];
 			// Increment last character of suffix
 			const lastChar = suffix.charCodeAt(suffix.length - 1);
-			const nextSuffix = suffix.substring(0, suffix.length - 1) + String.fromCharCode(lastChar + 1);
+			const nextSuffix = /z$/i.test(suffix)
+				? `${suffix}a`
+				: suffix.substring(0, suffix.length - 1) + String.fromCharCode(lastChar + 1);
 			return `S${sceneNum}${nextSuffix}`;
 		}
 
@@ -527,7 +545,7 @@ notes:
 				: isReturnFromFlashback
 					? this.getReturnFromFlashbackNumber(editor, settings)
 					: this.getNextSceneNumber(editor, settings);
-		const today = new Date().toISOString().split("T")[0] ?? "";
+		const today = localToday();
 		const rawTemplate =
 			settings?.sceneMarkerTemplate && settings.sceneMarkerTemplate.trim().length > 0
 				? settings.sceneMarkerTemplate
@@ -596,37 +614,24 @@ notes:
 			return;
 		}
 
-		// Check if selection is already wrapped
-		const cursor = editor.getCursor("from");
-		const cursorTo = editor.getCursor("to");
-		const content = editor.getValue();
-		const lines = content.split("\n");
+		// Fences go on their own lines, so work with whole lines
+		const first = editor.getCursor("from").line;
+		const to = editor.getCursor("to");
+		// Selecting up to the start of a line doesn't include that line
+		const last = to.ch === 0 && to.line > first ? to.line - 1 : to.line;
+		const lines = editor.getValue().split("\n");
+		const selected = lines.slice(first, last + 1);
 
-		// Check line before selection
-		const beforeLine = lines[cursor.line - 1] ?? "";
-		// Check line after selection
-		const afterLine = lines[cursorTo.line + 1] ?? "";
 		const isWrapped =
-			beforeLine.trim().startsWith("```") &&
-			afterLine.trim() === "```";
-
-		if (isWrapped) {
-			// Unwrap: need to manually remove the fence lines
-			// This is tricky with just replaceSelection, so we'll replace a larger range
-
-			// Get the full range including fence lines
-			const from = { line: cursor.line - 1, ch: 0 };
-			const to = {
-				line: cursorTo.line + 2,
-				ch: 0,
-			};
-
-			// Replace with just the selection content
-			editor.replaceRange(selection + "\n", from, to);
-		} else {
-			// Wrap
-			const wrapped = "```lonelog\n" + selection + "\n```";
-			editor.replaceSelection(wrapped);
-		}
+			/^\s*```(?:lonelog|partylog)?\s*$/.test(lines[first - 1] ?? "") &&
+			/^\s*```\s*$/.test(lines[last + 1] ?? "");
+		const from = isWrapped ? first - 1 : first;
+		const end = isWrapped ? last + 1 : last;
+		const replacement = isWrapped ? selected : ["```lonelog", ...selected, "```"];
+		editor.replaceRange(
+			replacement.join("\n"),
+			{ line: from, ch: 0 },
+			{ line: end, ch: (lines[end] ?? "").length }
+		);
 	}
 }

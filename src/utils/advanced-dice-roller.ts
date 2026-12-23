@@ -1,4 +1,4 @@
-import { RollResult, DiceRoller } from "./dice-roller";
+import { RollResult, DiceRoller, MAX_DICE } from "./dice-roller";
 
 export class AdvancedDiceRoller {
 	/**
@@ -29,7 +29,7 @@ export class AdvancedDiceRoller {
 		let total = 0;
 		let totalModifier = 0;
 
-		const compMatch = /(.+?)(vs|>=|<=|≥|≤|>|<|=|!=)(\d+)/.exec(cleanWithoutContext);
+		const compMatch = /(.+?)(vs|>=|<=|≥|≤|!=|>|<|=)[a-z]*(\d+)/.exec(cleanWithoutContext);
 		const expressionPart = compMatch && compMatch[1] ? compMatch[1] : cleanWithoutContext;
 
 		while ((match = tokenRegex.exec(expressionPart)) !== null) {
@@ -44,6 +44,7 @@ export class AdvancedDiceRoller {
 				
 				const isFate = sidesRaw === "f";
 				const sides = isFate ? "f" : parseInt(sidesRaw);
+				if (sides === 0 || originalRolls.length + count > MAX_DICE) return null;
 				
 				if (originalRolls.length === 0) firstSides = sides;
 
@@ -119,6 +120,8 @@ export class AdvancedDiceRoller {
 				success = total < target;
 			} else if (op === "=") {
 				success = total === target;
+			} else if (op === "!=") {
+				success = total !== target;
 			}
 
 			comparison = { operator: op, target, success };

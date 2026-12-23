@@ -23,7 +23,8 @@ export class CardRoller {
 	static drawStandard(includeDescription: boolean = true): string {
 		const rand = Math.random() * 54;
 		if (rand < 2) {
-			return rand < 1 ? "RJkr // Red Joker" : "BJkr // Black Joker";
+			const [card, name] = rand < 1 ? ["RJkr", "Red Joker"] : ["BJkr", "Black Joker"];
+			return includeDescription ? `${card} // ${name}` : `${card}`;
 		}
 		
 		const suitKeys = Object.keys(this.STANDARD_SUITS);
@@ -147,6 +148,8 @@ export class CardRoller {
 			for (let i = 0; i < segments.length; i++) {
 				if (segments[i] === req.original) {
 					segments[i] = toReplace;
+					// Two draws on one line are two cards
+					break;
 				}
 			}
 		}

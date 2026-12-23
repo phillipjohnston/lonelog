@@ -540,7 +540,8 @@ export class NotationParser {
 		while ((match = threadRegex.exec(content)) !== null) {
 			if (!match[1]) continue;
 			const name = match[1].trim();
-			const state = match[3]?.trim() || "Open";
+			// A mention without a state, such as "[#Thread:Name]", doesn't change it
+			const state = match[3]?.trim();
 
 			const lineNum = this.getLineNumber(content, match.index);
 
@@ -549,11 +550,11 @@ export class NotationParser {
 				existing.mentions.push(lineNum);
 				existing.lastMention = lineNum;
 				// Update state to most recent
-				existing.state = state;
+				if (state) existing.state = state;
 			} else {
 				threads.set(name, {
 					name,
-					state,
+					state: state || "Open",
 					mentions: [lineNum],
 					firstMention: lineNum,
 					lastMention: lineNum,

@@ -64,7 +64,10 @@ export class DashboardView extends ItemView {
 		return Promise.resolve();
 	}
 
+	private lastRefreshId = 0;
+
 	async refresh(): Promise<void> {
+		const refreshId = ++this.lastRefreshId;
 		const container = this.contentEl;
 		container.empty();
 
@@ -79,6 +82,8 @@ export class DashboardView extends ItemView {
 
 		this.currentFile = activeFile;
 		const content = await this.app.vault.read(activeFile);
+		// A newer refresh would add everything a second time
+		if (refreshId !== this.lastRefreshId) return;
 		this.elements = NotationParser.parse(content, getParserOptions(this.plugin.settings));
 
 		// --- HEADER ---

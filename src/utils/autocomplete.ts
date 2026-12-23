@@ -23,6 +23,8 @@ interface TagSuggestion {
 	current?: number;
 	max?: number;
 	archived?: boolean;
+	/** The current state of a thread. */
+	state?: string;
 	displayText: string;
 }
 
@@ -214,6 +216,7 @@ export class LonelogAutoComplete extends EditorSuggest<TagSuggestion> {
 				suggestions.push({
 					name,
 					type: "thread",
+					state: thread.state,
 					displayText: `${name} [${thread.state}]`,
 				});
 			}
@@ -503,7 +506,8 @@ export class LonelogAutoComplete extends EditorSuggest<TagSuggestion> {
 					}
 					break;
 				case "thread":
-					insertion = `${suggestion.name}|Open`;
+					// Mentioning a closed thread must not open it again
+					insertion = `${suggestion.name}|${suggestion.state ?? "Open"}`;
 					break;
 				case "clock": {
 					// Detect prefix (E: or Clock:)
@@ -511,7 +515,9 @@ export class LonelogAutoComplete extends EditorSuggest<TagSuggestion> {
 					break;
 				}
 				case "track":
-					insertion = `${suggestion.name} ${suggestion.current}/${suggestion.max}`;
+					insertion = suggestion.max === undefined
+						? `${suggestion.name} ${suggestion.current}`
+						: `${suggestion.name} ${suggestion.current}/${suggestion.max}`;
 					break;
 				case "timer":
 					insertion = `${suggestion.name} ${suggestion.current}`;
@@ -538,7 +544,7 @@ export class LonelogAutoComplete extends EditorSuggest<TagSuggestion> {
 		if (!isReference) {
 			const newPos = {
 				line: this.context.start.line,
-				ch: this.context.start.ch + insertion.length - 1,
+				ch: this.context.start.ch + insertion.length,
 			};
 			editor.setCursor(newPos);
 		}
